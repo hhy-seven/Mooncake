@@ -650,7 +650,17 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
 
         accept_standby_runtime_updates.store(false, std::memory_order_release);
+        const auto promotion_started = std::chrono::steady_clock::now();
         auto promotion_ctx = standby_controller->PromoteStandbyAndExport();
+        const auto promotion_elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - promotion_started)
+                .count();
+        LOG(INFO) << "[HA-RESTORE] component=supervisor view_version="
+                  << leadership_session->view.view_version
+                  << " stage=promotion phase=end elapsed_ms="
+                  << promotion_elapsed_ms
+                  << " ok=" << (promotion_ctx ? "true" : "false");
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("promotion", term_lease);
         }
@@ -742,16 +752,30 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 #endif
         }
 
-        mooncake::WrappedMasterServiceConfig wrapped_config(
-            config, leadership_session->view.view_version);
         // The serving primary handles heartbeats/unmounts, so forward the
         // metadata cleanup config here like the non-HA path does.
         // Keep the gate alive until after the service is destroyed because the
         // OpLog writer owned by the service invokes a callback that uses it.
         detail::ServingStateGate serving_state;
-        auto wrapped_master_service = std::make_shared<WrappedMasterService>(
-            wrapped_config, config.http_metadata_server,
-            config.http_metadata_remote_url);
+        std::shared_ptr<WrappedMasterService> wrapped_master_service;
+        if (promotion_ctx->replay_mode && promotion_ctx->replay_service) {
+            // Standby replay: adopt the already-built index so promotion is a
+            // mode switch, not an object-by-object rebuild.
+            wrapped_master_service = std::move(promotion_ctx->replay_service);
+            if (config.http_metadata_server) {
+                wrapped_master_service->master_service()
+                 .setHttpMetadataServer(config.http_metadata_server);
+            } else if (!config.http_metadata_remote_url.empty()) {
+                wrapped_master_service->master_service()
+                 .setHttpMetadataRemoteUrl(config.http_metadata_remote_url);
+            }
+        } else {
+            mooncake::WrappedMasterServiceConfig wrapped_config(
+                config, leadership_session->view.view_version);
+            wrapped_master_service = std::make_shared<WrappedMasterService>(
+                wrapped_config, config.http_metadata_server,
+                config.http_metadata_remote_url);
+        }
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
@@ -818,16 +842,35 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // Keep the handoff until serving is established so restore failure
         // or a later lease loss can still resume from the applied cursor.
         SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
-        auto restore_result =
-            promotion_ctx->metadata_store
-                ? wrapped_master_service->RestoreFromBatchOpLogPromotion(
-                      *promotion_ctx->metadata_store,
-                      promotion_ctx->applied_cursor, promotion_ctx->segments,
-                      promotion_ctx->max_replica_id,
-                      static_cast<size_t>(config.snapshot_chunk_object_count))
-                : wrapped_master_service->RestoreFromStandby(
-                      promotion_ctx->objects, promotion_ctx->applied_seq_id,
-                      promotion_ctx->segments, promotion_ctx->weight_metadata);
+        const auto restore_started = std::chrono::steady_clock::now();
+        tl::expected<void, ErrorCode> restore_result{};
+        const char* restore_stage = nullptr;
+        if (promotion_ctx->replay_mode) {
+            restore_stage = "restore_replay";
+            restore_result = wrapped_master_service->master_service()
+                                 .PromoteReplayToServing(
+                                     leadership_session->view.view_version);
+        } else if (promotion_ctx->metadata_store) {
+            restore_stage = "restore_batch_oplog";
+            restore_result = wrapped_master_service->RestoreFromBatchOpLogPromotion(
+                *promotion_ctx->metadata_store, promotion_ctx->applied_cursor,
+                promotion_ctx->segments, promotion_ctx->max_replica_id,
+                static_cast<size_t>(config.snapshot_chunk_object_count));
+        } else {
+            restore_stage = "restore_standby";
+            restore_result = wrapped_master_service->RestoreFromStandby(
+                promotion_ctx->objects, promotion_ctx->applied_seq_id,
+                promotion_ctx->segments, promotion_ctx->weight_metadata);
+        }
+        const auto restore_elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - restore_started)
+                .count();
+        LOG(INFO) << "[HA-RESTORE] component=supervisor view_version="
+                  << leadership_session->view.view_version
+                  << " stage=" << restore_stage
+                  << " phase=end elapsed_ms=" << restore_elapsed_ms
+                  << " ok=" << (restore_result ? "true" : "false");
         if (ShutdownObserved(shutdown_requested)) {
             std::unique_ptr<LeadershipMonitorHandle> no_monitor;
             stop_term_resources(no_monitor);

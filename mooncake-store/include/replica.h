@@ -418,6 +418,7 @@ class Replica {
 
     ~Replica() {
         if (status_ == ReplicaStatus::UNDEFINED) return;
+        if (!account_metrics_) return;
         if (is_disk_replica()) {
             MasterMetricManager::instance().dec_allocated_file_size(
                 std::get<DiskReplicaData>(data_).object_size);
@@ -425,6 +426,26 @@ class Replica {
             MasterMetricManager::instance().dec_allocated_file_size(
                 std::get<LocalDiskReplicaData>(data_).object_size);
         }
+    }
+
+    // Standby replay constructs replicas without touching MasterMetricManager
+    // so a sync follower does not perturb the serving metrics. Promotion
+    // rebases each replica exactly once through this idempotent hook, keeping
+    // inc/dec symmetric across replay -> serving -> replay cycles.
+    void EnableAccounting() {
+        if (account_metrics_) {
+            return;
+        }
+        if (status_ != ReplicaStatus::UNDEFINED) {
+            if (is_disk_replica()) {
+                MasterMetricManager::instance().inc_allocated_file_size(
+                    std::get<DiskReplicaData>(data_).object_size);
+            } else if (is_local_disk_replica()) {
+                MasterMetricManager::instance().inc_allocated_file_size(
+                    std::get<LocalDiskReplicaData>(data_).object_size);
+            }
+        }
+        account_metrics_ = true;
     }
 
     // Copy-construction is not allowed.
@@ -436,10 +457,12 @@ class Replica {
         : id_(src.id_),
           data_(std::move(src.data_)),
           status_(src.status_),
+          account_metrics_(src.account_metrics_),
           refcnt_(src.refcnt_.exchange(0)) {
         // Mark the source as moved-from so its destructor doesn't
         // double-decrement metrics.
         src.status_ = ReplicaStatus::UNDEFINED;
+        src.account_metrics_ = false;
     }
 
     Replica& operator=(Replica&& src) noexcept {
@@ -449,7 +472,7 @@ class Replica {
         }
 
         // Decrement metric for the current object before overwriting.
-        if (status_ != ReplicaStatus::UNDEFINED) {
+        if (status_ != ReplicaStatus::UNDEFINED && account_metrics_) {
             if (is_disk_replica()) {
                 MasterMetricManager::instance().dec_allocated_file_size(
                     std::get<DiskReplicaData>(data_).object_size);
@@ -462,9 +485,11 @@ class Replica {
         id_ = src.id_;
         data_ = std::move(src.data_);
         status_ = src.status_;
+        account_metrics_ = src.account_metrics_;
         refcnt_.store(src.refcnt_.exchange(0));
         // Mark src as moved-from.
         src.status_ = ReplicaStatus::UNDEFINED;
+        src.account_metrics_ = false;
 
         return *this;
     }
@@ -904,24 +929,33 @@ class Replica {
     }
 
     Replica(ReplicaID id, std::string file_path, uint64_t object_size,
-            ReplicaStatus status)
+            ReplicaStatus status, bool account_metrics = true)
         : id_(id),
           data_(DiskReplicaData{std::move(file_path), object_size}),
           status_(status),
+          account_metrics_(account_metrics),
           refcnt_(0) {
-        MasterMetricManager::instance().inc_allocated_file_size(object_size);
+        if (account_metrics_) {
+            MasterMetricManager::instance().inc_allocated_file_size(
+                object_size);
+        }
     }
 
     Replica(ReplicaID id, UUID client_id, uint64_t object_size,
             std::string transport_endpoint, ReplicaStatus status,
-            ClientSessionSharedPtr owner_session = nullptr)
+            ClientSessionSharedPtr owner_session = nullptr,
+            bool account_metrics = true)
         : id_(id),
           data_(LocalDiskReplicaData{client_id, object_size,
                                      std::move(transport_endpoint),
                                      std::move(owner_session)}),
           status_(status),
+          account_metrics_(account_metrics),
           refcnt_(0) {
-        MasterMetricManager::instance().inc_allocated_file_size(object_size);
+        if (account_metrics_) {
+            MasterMetricManager::instance().inc_allocated_file_size(
+                object_size);
+        }
     }
 
     Replica(ReplicaID id, DistributedFSDescriptor descriptor,
@@ -941,6 +975,9 @@ class Replica {
                  LocalDiskReplicaData, DfsReplicaData>
         data_;
     ReplicaStatus status_{ReplicaStatus::UNDEFINED};
+    // False only for replicas built while a standby replays OpLog into a
+    // non-serving index; EnableAccounting() flips it once at promotion.
+    bool account_metrics_{true};
 
     friend class MasterService;  // Standby restore advances next_id_
     std::atomic<uint32_t> refcnt_{0};

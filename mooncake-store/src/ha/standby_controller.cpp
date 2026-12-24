@@ -14,9 +14,15 @@
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "hot_standby_service.h"
+#include "rpc_service.h"
 
 namespace mooncake {
 namespace ha {
+
+// Out-of-line because PromotionContext owns a WrappedMasterService, which the
+// header only forward-declares.
+PromotionContext::PromotionContext(PromotionContext&&) noexcept = default;
+PromotionContext::~PromotionContext() = default;
 
 namespace {
 
@@ -28,7 +34,7 @@ struct StandbyRuntimeCapabilities {
 std::unique_ptr<HotStandbyService> CreateStandbyService(
     const MasterServiceSupervisorConfig& config,
     const StandbyRuntimeCapabilities& capabilities) {
-    return std::make_unique<HotStandbyService>(HotStandbyConfig{
+    HotStandbyConfig hot_config{
         .standby_id = config.local_hostname,
         .primary_address = "",
         .verification_interval_sec = 30,
@@ -36,9 +42,18 @@ std::unique_ptr<HotStandbyService> CreateStandbyService(
         .enable_verification = false,
         .enable_snapshot_bootstrap = config.enable_oplog_snapshot,
         .enable_oplog_following = capabilities.has_oplog_following,
+        .enable_standby_replay = config.standby_replay_mode,
         .oplog_poll_interval_ms = config.oplog_poll_interval_ms,
         .batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec,
-    });
+    };
+    if (config.standby_replay_mode) {
+        // Replay builds a lightweight MasterService whose index promotion
+        // adopts in place.
+        hot_config.replay_service_config =
+            WrappedMasterServiceConfig(config, /*view_version_param=*/0);
+        hot_config.replay_service_config.standby_replay_mode = true;
+    }
+    return std::make_unique<HotStandbyService>(hot_config);
 }
 
 StandbyRuntimeCapabilities BuildStandbyRuntimeCapabilities(
@@ -310,6 +325,37 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             return tl::unexpected(promote_error);
         }
 
+        if (standby_service_->ReplayService() != nullptr) {
+            auto handoff = standby_service_->PromoteReplayAndDetach();
+            if (!handoff) {
+                standby_service_->MarkAppliedCursorForRestart();
+                standby_service_->Stop();
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    standby_running_ = false;
+                    last_standby_error_ = handoff.error();
+                }
+                NotifyRuntimeStateIfChanged();
+                return tl::unexpected(handoff.error());
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                standby_running_ = false;
+                last_standby_error_ = ErrorCode::OK;
+            }
+            NotifyRuntimeStateIfChanged();
+            if (batch_oplog_snapshot_coordinator_) {
+                batch_oplog_snapshot_coordinator_->Stop();
+            }
+            PromotionContext ctx;
+            ctx.replay_mode = true;
+            ctx.applied_seq_id = handoff->applied_cursor.last_seq;
+            ctx.applied_cursor = handoff->applied_cursor;
+            ctx.producer_view_version = handoff->producer_view_version;
+            ctx.replay_service = std::move(handoff->replay_service);
+            return ctx;
+        }
+
         if (standby_service_->IsBatchOpLogSnapshotMode()) {
             auto handoff = standby_service_->PromoteAndDetachBatchOpLogStore();
             if (!handoff) {
@@ -401,6 +447,14 @@ class CapabilityDrivenStandbyController final : public StandbyController {
     }
 
     ErrorCode RestorePromotionBaseline(PromotionContext context) override {
+        if (context.replay_mode) {
+            if (context.replay_service) {
+                standby_service_->PreserveReplayBaseline(
+                    std::move(context.replay_service), context.applied_cursor,
+                    context.producer_view_version);
+            }
+            return ErrorCode::OK;
+        }
         if (!context.metadata_store) {
             return ErrorCode::OK;
         }

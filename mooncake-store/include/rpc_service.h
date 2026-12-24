@@ -432,6 +432,11 @@ class WrappedMasterService {
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;
 
+    // Standby replay wiring: the underlying service applies OpLog entries
+    // directly into its index, and promotion flips it to serving in place.
+    MasterService& master_service() { return master_service_; }
+    const MasterService& master_service() const { return master_service_; }
+
    private:
     MasterService master_service_;
 };

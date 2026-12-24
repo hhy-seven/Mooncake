@@ -54,6 +54,10 @@ class MasterAdminServer {
 
     std::string BuildMetricsText() const;
 
+    // Synthesizes the role info metrics (master_is_leader, master_role_info,
+    // master_runtime_state_info) from the runtime state.
+    std::string BuildRoleMetricsText() const;
+
     std::string BuildTenantQuotaMetricsText() const;
 
     std::string BuildMetricsSummaryText() const;

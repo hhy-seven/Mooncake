@@ -387,11 +387,32 @@ MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
     };
 }
 
+std::string MasterAdminServer::BuildRoleMetricsText() const {
+    const RuntimeSnapshot snapshot = SnapshotState();
+    const std::string_view role = ha::MasterRuntimeRoleToString(snapshot.state);
+    const int is_leader = role == "leader" ? 1 : 0;
+    std::ostringstream oss;
+    oss << "# HELP master_is_leader Whether this master currently holds "
+           "leadership for its cluster (leader warmup or serving).\n"
+        << "# TYPE master_is_leader gauge\n"
+        << "master_is_leader " << is_leader << "\n"
+        << "# HELP master_role_info Runtime role of this master process.\n"
+        << "# TYPE master_role_info gauge\n"
+        << "master_role_info{role=\"" << role << "\"} 1\n"
+        << "# HELP master_runtime_state_info Runtime state of this master "
+           "process.\n"
+        << "# TYPE master_runtime_state_info gauge\n"
+        << "master_runtime_state_info{state=\""
+        << ha::MasterRuntimeStateToString(snapshot.state) << "\"} 1\n";
+    return oss.str();
+}
+
 std::string MasterAdminServer::BuildMetricsText() const {
     RefreshStorageMetrics();
     std::string metrics = AppendMetricSections(
         MasterMetricManager::instance().serialize_metrics(),
         HAMetricManager::instance().serialize_metrics());
+    metrics = AppendMetricSections(std::move(metrics), BuildRoleMetricsText());
     auto tenant_metrics = BuildTenantQuotaMetricsText();
     if (tenant_metrics.empty()) {
         return metrics;

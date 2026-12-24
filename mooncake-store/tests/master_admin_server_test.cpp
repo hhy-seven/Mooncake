@@ -703,6 +703,34 @@ TEST_F(MasterAdminServerTest, RoleWithAllStates) {
     admin.Stop();
 }
 
+TEST_F(MasterAdminServerTest, MetricsExposeLeadershipRole) {
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    auto metrics = HttpGet(port, "/metrics");
+    EXPECT_EQ(metrics.http_status, 200);
+    EXPECT_NE(metrics.body.find("\nmaster_is_leader 1\n"), std::string::npos);
+    EXPECT_NE(metrics.body.find("master_role_info{role=\"leader\"} 1"),
+              std::string::npos);
+    EXPECT_NE(
+        metrics.body.find("master_runtime_state_info{state=\"serving\"} 1"),
+        std::string::npos);
+
+    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    metrics = HttpGet(port, "/metrics");
+    EXPECT_EQ(metrics.http_status, 200);
+    EXPECT_NE(metrics.body.find("\nmaster_is_leader 0\n"), std::string::npos);
+    EXPECT_NE(metrics.body.find("master_role_info{role=\"standby\"} 1"),
+              std::string::npos);
+    EXPECT_NE(
+        metrics.body.find("master_runtime_state_info{state=\"standby\"} 1"),
+        std::string::npos);
+
+    admin.Stop();
+}
+
 TEST_F(MasterAdminServerTest, ServiceEndpointsReturn503WhenServiceUnavailable) {
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);

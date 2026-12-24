@@ -521,13 +521,18 @@ MasterService::MasterService(const MasterServiceConfig& config)
                            config.dynamic_replication_admission_qps_threshold,
                            config.dynamic_replication_max_memory_replicas),
       enable_oplog_(config.enable_ha && config.enable_oplog &&
-                    ha::HaBackendSupportsOpLog(config.ha_backend_type)),
+                    ha::HaBackendSupportsOpLog(config.ha_backend_type) &&
+                    !config.standby_replay_mode),
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
       oplog_batch_max_entries_(config.oplog_batch_max_entries),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
+      replay_only_(config.standby_replay_mode),
+      replay_mode_(config.standby_replay_mode),
+      ha_backend_type_(config.ha_backend_type),
+      ha_backend_connstring_(config.ha_backend_connstring),
       cluster_id_(config.cluster_id),
       root_fs_dir_(config.root_fs_dir),
       enable_disk_eviction_(config.enable_disk_eviction),
@@ -731,8 +736,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
     }
 
     InitDfsAllocatorFromEnvironment(config);
-    kv_event_publisher_ =
-        std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
+    // A replaying standby publishes no KV events; KvEventsEnabled() already
+    // reports false for a null publisher.
+    if (!replay_only_) {
+        kv_event_publisher_ =
+            std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
+    }
     kv_track_tenant_epochs_ = KvEventsEnabled();
 
     if (enable_oplog_ && !cluster_id_.empty()) {
@@ -777,6 +786,44 @@ MasterService::MasterService(const MasterServiceConfig& config)
     CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
         OnClientSessionChanged(event);
     }));
+    if (replay_only_) {
+        // A replaying standby owns a live index but runs no background
+        // workers, writer, metrics, or RPC. Promotion starts the workers in
+        // place, so failover never rebuilds the index.
+        lifecycle_state_.store(RestoreLifecycleState::kReplaying,
+                               std::memory_order_release);
+        standby_segment_table_ = std::make_unique<StandbySegmentTable>();
+        VLOG(1) << "action=standby_replay_mode_initialized";
+    } else {
+        StartServingWorkers();
+    }
+
+    if (!root_fs_dir_.empty()) {
+        use_disk_replica_ = true;
+        if (config.global_file_segment_size ==
+            std::numeric_limits<int64_t>::max()) {
+            MasterMetricManager::instance().set_dfs_capacity_unlimited(true);
+        } else {
+            MasterMetricManager::instance().inc_total_file_capacity(
+                config.global_file_segment_size);
+        }
+    }
+
+    if (config.enable_cxl) {
+        allocation_strategy_ = std::make_shared<CxlAllocationStrategy>();
+        const auto result = segment_manager_.initializeCxlAllocator(
+            config.cxl_path, config.cxl_size);
+        LOG_IF(FATAL, result != ErrorCode::OK)
+            << "Failed to initialize CXL allocator: "
+            << static_cast<int>(result);
+        VLOG(1) << "action=start_cxl_global_allocator";
+    }
+}
+
+void MasterService::StartServingWorkers() {
+    if (serving_workers_started_.exchange(true, std::memory_order_acq_rel)) {
+        return;  // already started
+    }
     // Start these owned lifecycles before any raw std::thread so a startup
     // failure can unwind the constructor normally instead of encountering
     // joinable thread destructors. Cleanup must be able to accept work before
@@ -829,27 +876,314 @@ MasterService::MasterService(const MasterServiceConfig& config)
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         TrySubmitDynamicReplicaProposal(ObjectIdentity{tenant_id, key});
     });
+}
 
-    if (!root_fs_dir_.empty()) {
-        use_disk_replica_ = true;
-        if (config.global_file_segment_size ==
-            std::numeric_limits<int64_t>::max()) {
-            MasterMetricManager::instance().set_dfs_capacity_unlimited(true);
-        } else {
-            MasterMetricManager::instance().inc_total_file_capacity(
-                config.global_file_segment_size);
+void MasterService::AdvanceReplicaNextId(ReplicaID id) {
+    const ReplicaID desired = id + 1;
+    ReplicaID current = Replica::next_id_.load();
+    while (current < desired &&
+           !Replica::next_id_.compare_exchange_weak(current, desired)) {
+    }
+}
+
+tl::expected<std::optional<Replica>, ErrorCode>
+MasterService::BuildReplayReplica(const TenantId& tenant_id,
+                                  const std::string& key,
+                                  const Replica::Descriptor& desc,
+                                  uint64_t object_size,
+                                  ClientSessionRegistry::RestoreBatch& owners,
+                                  uintptr_t& out_address, uint64_t& out_size) {
+    out_address = 0;
+    out_size = 0;
+    if (desc.is_memory_replica()) {
+        const auto& buffer = desc.get_memory_descriptor().buffer_descriptor;
+        auto bind = standby_segment_table_->Lookup(buffer.transport_endpoint_);
+        if (!bind.has_value()) {
+            // The log can still carry replicas on segments unloaded before the
+            // handoff. Those are gone for good, so drop just this replica.
+            LOG(WARNING) << "ReplayPublish: dropping replica id=" << desc.id
+                         << " on unknown memory endpoint="
+                         << buffer.transport_endpoint_
+                         << ", tenant=" << tenant_id.value()
+                         << ", key=" << key;
+            return std::optional<Replica>{};
         }
+        if (buffer.size_ != object_size || buffer.size_ == 0) {
+            LOG(ERROR) << "ReplayPublish: invalid memory descriptor, tenant="
+                       << tenant_id.value() << ", key=" << key;
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (desc.status != ReplicaStatus::REMOVED &&
+            desc.status != ReplicaStatus::FAILED) {
+            if (!standby_segment_table_->ReserveRange(
+                    buffer.transport_endpoint_, buffer.buffer_address_,
+                    buffer.size_)) {
+                LOG(ERROR) << "ReplayPublish: overlapping or over-capacity "
+                              "memory descriptor, tenant="
+                           << tenant_id.value() << ", key=" << key;
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+        }
+        auto restored_buffer =
+            std::make_unique<AllocatedBuffer>(bind->keepalive, buffer);
+        restored_buffer->bindSegmentLifetime(bind->lifetime);
+        out_address = buffer.buffer_address_;
+        out_size = buffer.size_;
+        return std::optional<Replica>(
+            Replica(desc.id, std::move(restored_buffer), desc.status));
+    }
+    if (desc.is_nof_replica()) {
+        const auto& buffer = desc.get_nof_descriptor().buffer_descriptor;
+        if (buffer.size_ != object_size || buffer.size_ == 0) {
+            LOG(ERROR) << "ReplayPublish: invalid NoF descriptor, tenant="
+                       << tenant_id.value() << ", key=" << key;
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        auto& alloc = replay_nof_allocators_[buffer.transport_endpoint_];
+        if (!alloc) {
+            alloc = std::make_shared<DummyBufferAllocator>(
+                buffer.transport_endpoint_, buffer.transport_endpoint_);
+        }
+        auto restored_buffer =
+            std::make_unique<AllocatedBuffer>(alloc, buffer);
+        return std::optional<Replica>(Replica(
+            desc.id, std::move(restored_buffer), desc.status,
+            ReplicaType::NOF_SSD));
+    }
+    if (desc.is_disk_replica()) {
+        const auto& disk_desc = desc.get_disk_descriptor();
+        if (disk_desc.object_size != object_size) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return std::optional<Replica>(Replica(
+            desc.id, disk_desc.file_path, disk_desc.object_size, desc.status,
+            /*account_metrics=*/true));
+    }
+    if (desc.is_local_disk_replica()) {
+        const auto& local = desc.get_local_disk_descriptor();
+        if (local.object_size != object_size) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return std::optional<Replica>(Replica(
+            desc.id, local.client_id, local.object_size,
+            local.transport_endpoint, desc.status,
+            owners.FindOrCreate(local.client_id), /*account_metrics=*/true));
+    }
+    if (desc.is_dfs_replica()) {
+        const auto& dfs_desc = desc.get_dfs_descriptor();
+        if (!use_kvcs_ || dfs_desc.object_size != object_size) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return std::optional<Replica>(Replica(desc.id, dfs_desc, desc.status));
+    }
+    LOG(ERROR) << "ReplayPublish: unsupported replica descriptor, tenant="
+               << tenant_id.value() << ", key=" << key;
+    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+}
+
+tl::expected<void, ErrorCode> MasterService::ReplayPublish(
+    const TenantId& tenant_id, const std::string& key,
+    const MetadataPayload& payload) {
+    if (!replay_mode_.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const TenantId resolved_tenant(
+        enable_multi_tenants_ ? tenant_id.value()
+                              : std::string(TenantId::kDefaultValue));
+    if (!resolved_tenant.IsValid()) {
+        return tl::make_unexpected(ErrorCode::TENANT_NOT_REGISTERED);
     }
 
-    if (config.enable_cxl) {
-        allocation_strategy_ = std::make_shared<CxlAllocationStrategy>();
-        const auto result = segment_manager_.initializeCxlAllocator(
-            config.cxl_path, config.cxl_size);
-        LOG_IF(FATAL, result != ErrorCode::OK)
-            << "Failed to initialize CXL allocator: "
-            << static_cast<int>(result);
-        VLOG(1) << "action=start_cxl_global_allocator";
+    auto owners = client_sessions_.BeginRestore();
+    MetadataAccessorRW accessor(this, {resolved_tenant, key},
+                                MetadataAccessorRW::CreateKey{
+                                    /*cleanup_invalid=*/false});
+    if (accessor.IsPublished()) {
+        // Upsert: replace the object still present under the key.
+        standby_segment_table_->ReleaseObject(resolved_tenant,
+                                              accessor.GetRef(),
+                                              accessor.Get());
+        accessor.TearDownForReplay();
     }
+
+    std::vector<Replica> replicas;
+    replicas.reserve(payload.replicas.size());
+    bool dropped_stale = false;
+    ReplicaID max_id = 0;
+    for (const auto& desc : payload.replicas) {
+        uintptr_t address = 0;
+        uint64_t size = 0;
+        auto built = BuildReplayReplica(resolved_tenant, key, desc, payload.size,
+                                        owners, address, size);
+        if (!built) {
+            return tl::make_unexpected(built.error());
+        }
+        if (!built->has_value()) {
+            dropped_stale = true;
+            continue;
+        }
+        replicas.push_back(std::move(*built.value()));
+        max_id = std::max(max_id, desc.id);
+    }
+    if (replicas.empty() && dropped_stale) {
+        LOG(WARNING) << "ReplayPublish: dropping object with no surviving "
+                        "replicas, tenant="
+                     << resolved_tenant.value() << ", key=" << key;
+        return {};
+    }
+
+    const auto now = std::chrono::system_clock::now();
+    const route::Generation generation = accessor.Publish(
+        payload.client_id, now, payload.size, std::move(replicas),
+        std::nullopt, payload.hard_pinned.value_or(false),
+        payload.data_type.value_or(ObjectDataType::UNKNOWN),
+        payload.group_id.value_or(""), resolved_tenant, key,
+        payload.residency_affinity_id.value_or(""),
+        /*account_metrics=*/true);
+    auto& metadata = accessor.Get();
+    metadata.MutablePart(0).SetChecksum(payload.object_checksum);
+    metadata.session_id = payload.session_id.value_or("");
+
+    // Bind each live memory replica to the object so a remount re-adopts it
+    // without walking the whole index.
+    const route::ObjectRef ref{key, generation};
+    for (const Replica& replica : metadata.GetAllReplicas()) {
+        if (!replica.is_live_memory_replica()) {
+            continue;
+        }
+        const auto endpoint = replica.transport_endpoint();
+        if (!endpoint.has_value()) {
+            continue;
+        }
+        standby_segment_table_->RecordReplica(*endpoint, resolved_tenant, ref,
+                                              replica.id());
+    }
+    AdvanceReplicaNextId(max_id);
+    owners.Commit();
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::ReplayErase(
+    const TenantId& tenant_id, const std::string& key) {
+    if (!replay_mode_.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const TenantId resolved_tenant(
+        enable_multi_tenants_ ? tenant_id.value()
+                              : std::string(TenantId::kDefaultValue));
+    if (!resolved_tenant.IsValid()) {
+        return tl::make_unexpected(ErrorCode::TENANT_NOT_REGISTERED);
+    }
+    MetadataAccessorRW accessor(this, {resolved_tenant, key},
+                                MetadataAccessorRW::AsIs{});
+    if (!accessor.IsPublished()) {
+        return {};  // idempotent: a retry may re-apply a removal
+    }
+    standby_segment_table_->ReleaseObject(resolved_tenant, accessor.GetRef(),
+                                          accessor.Get());
+    accessor.TearDownForReplay();
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::ReplayLoadSegments(
+    const std::vector<StandbySegmentInfo>& segments) {
+    if (!replay_mode_.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    standby_segment_table_->Clear();
+    for (const auto& seg : segments) {
+        const bool already_mounted =
+            segment_manager_.HasSegmentByEndpoint(seg.transport_endpoint);
+        standby_segment_table_->OnMount(seg, already_mounted);
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::ReplaySegmentMount(
+    const StandbySegmentInfo& info) {
+    if (!replay_mode_.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const bool already_mounted =
+        segment_manager_.HasSegmentByEndpoint(info.transport_endpoint);
+    standby_segment_table_->OnMount(info, already_mounted);
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::ReplaySegmentUpdate(
+    const StandbySegmentInfo& info) {
+    if (!replay_mode_.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    standby_segment_table_->OnUpdate(info);
+    return {};
+}
+
+void MasterService::ReplaySegmentUnmount(
+    const std::string& transport_endpoint) {
+    if (standby_segment_table_) {
+        standby_segment_table_->OnUnmount(transport_endpoint);
+    }
+}
+
+std::vector<StandbySegmentInfo> MasterService::ReplaySnapshotSegments() const {
+    return standby_segment_table_ ? standby_segment_table_->SnapshotSegments()
+                                  : std::vector<StandbySegmentInfo>{};
+}
+
+void MasterService::RebaseStandbyMetrics() {
+    if (standby_segment_table_) {
+        auto orphans = standby_segment_table_->AdoptOrphans();
+        for (auto& orphan : orphans) {
+            if (orphan.charged_bytes > 0) {
+                MasterMetricManager::instance().inc_allocated_mem_size(
+                    orphan.info.segment_name,
+                    static_cast<int64_t>(orphan.charged_bytes));
+            }
+            // Make replay promotion honor already-mounted segments exactly like
+            // RestoreFromStandbyStateCore does.
+            orphan.lifetime.SetServing(
+                    segment_manager_.HasSegmentByEndpoint(orphan.info.transport_endpoint));
+        }
+        orphaned_segments_.Reset(std::move(orphans));
+    }
+}
+
+tl::expected<void, ErrorCode> MasterService::PromoteReplayToServing(
+    ViewVersionId view_version) {
+    if (!replay_only_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    view_version_ = view_version;
+    // Build the batch OpLog writer now that the acquired view is known.
+    if (!cluster_id_.empty() && !ha_backend_connstring_.empty()) {
+        auto backend_type = ha::ParseHABackendType(ha_backend_type_);
+        if (!backend_type.has_value()) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        auto backend = CreateHaKvBackend(ha::HABackendSpec{
+            .type = backend_type.value(),
+            .connstring = ha_backend_connstring_,
+            .cluster_namespace = cluster_id_,
+        });
+        if (!backend) {
+            return tl::make_unexpected(backend.error());
+        }
+        ErrorCode err = InitializeBatchOpLogWriter(
+            std::move(backend.value()), /*require_fenced_writer=*/true);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+        enable_oplog_.store(true, std::memory_order_release);
+    }
+    RebaseStandbyMetrics();
+    replay_mode_.store(false, std::memory_order_release);
+    lifecycle_state_.store(RestoreLifecycleState::kReady,
+                           std::memory_order_release);
+    StartServingWorkers();
+    LOG(INFO) << "Standby replay promoted to serving in place, view_version="
+              << view_version;
+    return {};
 }
 
 tl::expected<int, ErrorCode> MasterService::GetDfsShardCount() const {
@@ -4802,6 +5136,8 @@ const char* RestoreLifecycleStateToString(
     switch (state) {
         case MasterService::RestoreLifecycleState::kConstructed:
             return "Constructed";
+        case MasterService::RestoreLifecycleState::kReplaying:
+            return "Replaying";
         case MasterService::RestoreLifecycleState::kRecovering:
             return "Recovering";
         case MasterService::RestoreLifecycleState::kReady:
@@ -4840,9 +5176,10 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     // retry -- a retry starts after the previous attempt returned.
     RestoreLifecycleState expected =
         lifecycle_state_.load(std::memory_order_acquire);
-    if (expected == RestoreLifecycleState::kServing) {
+    if (expected == RestoreLifecycleState::kServing ||
+        expected == RestoreLifecycleState::kReplaying) {
         LOG(ERROR) << "RestoreFromStandbyState: refusing restore of a "
-                      "serving service (lifecycle state="
+                      "serving/replaying service (lifecycle state="
                    << RestoreLifecycleStateToString(expected) << ")";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -4913,6 +5250,7 @@ bool MasterService::AdmitsBusinessWorkers() const {
     // that lock from these paths must add an explicit quiesce step
     // (drain or epoch) instead of relying on this predicate.
     switch (lifecycle_state_.load(std::memory_order_acquire)) {
+        case RestoreLifecycleState::kReplaying:
         case RestoreLifecycleState::kRecovering:
         case RestoreLifecycleState::kFailed:
             return false;

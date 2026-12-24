@@ -220,6 +220,15 @@ class OpLogApplierTest : public ::testing::Test {
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
+    // Live view of the legacy target's segment registry. Tests hold this
+    // reference across later applies, so a SnapshotSegments() copy would go
+    // stale.
+    const StandbySegmentRegistry& SegmentRegistry() const {
+        return static_cast<const StandbyMetadataStoreTarget&>(
+                   applier_->target())
+            .segment_registry();
+    }
+
     std::unique_ptr<MockMetadataStore> mock_metadata_store_;
     std::unique_ptr<OpLogApplier> applier_;
     std::string cluster_id_;
@@ -1143,7 +1152,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentMount) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
 
-    const auto& registry = applier_->GetSegmentRegistry();
+    const auto& registry = SegmentRegistry();
     EXPECT_TRUE(registry.HasSegment("192.168.1.1:12345"));
     auto info = registry.GetSegment("192.168.1.1:12345");
     ASSERT_TRUE(info.has_value());
@@ -1159,7 +1168,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUnmount) {
     OpLogEntry mount_entry =
         MakeEntry(1, OpType::SEGMENT_MOUNT, "seg1", mount_payload);
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount_entry));
-    EXPECT_TRUE(applier_->GetSegmentRegistry().HasSegment("192.168.1.1:12345"));
+    EXPECT_TRUE(SegmentRegistry().HasSegment("192.168.1.1:12345"));
 
     // Then unmount
     std::string unmount_payload =
@@ -1170,7 +1179,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUnmount) {
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
 
     EXPECT_FALSE(
-        applier_->GetSegmentRegistry().HasSegment("192.168.1.1:12345"));
+        SegmentRegistry().HasSegment("192.168.1.1:12345"));
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentUpdate) {
@@ -1182,7 +1191,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUpdate) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount_entry));
 
     auto info_before =
-        applier_->GetSegmentRegistry().GetSegment("192.168.1.1:12345");
+        SegmentRegistry().GetSegment("192.168.1.1:12345");
     ASSERT_TRUE(info_before.has_value());
     EXPECT_EQ(1024u, info_before->capacity);
 
@@ -1195,7 +1204,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUpdate) {
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
 
     auto info_after =
-        applier_->GetSegmentRegistry().GetSegment("192.168.1.1:12345");
+        SegmentRegistry().GetSegment("192.168.1.1:12345");
     ASSERT_TRUE(info_after.has_value());
     EXPECT_EQ(2048u, info_after->capacity);
 }
@@ -1206,7 +1215,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentMount_InvalidPayload) {
     // Should not crash, but should not add segment either
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_FALSE(applier_->GetSegmentRegistry().HasSegment("seg1"));
+    EXPECT_FALSE(SegmentRegistry().HasSegment("seg1"));
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentUnmount_NonExistent) {
@@ -1218,7 +1227,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUnmount_NonExistent) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(unmount_entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
     EXPECT_FALSE(
-        applier_->GetSegmentRegistry().HasSegment("192.168.1.1:12345"));
+        SegmentRegistry().HasSegment("192.168.1.1:12345"));
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentOperations_Mixed) {
@@ -1237,7 +1246,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentOperations_Mixed) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount2));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount3));
 
-    const auto& registry = applier_->GetSegmentRegistry();
+    const auto& registry = SegmentRegistry();
     EXPECT_EQ(3u, registry.GetAllSegments().size());
 
     // Unmount one

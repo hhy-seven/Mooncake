@@ -56,6 +56,7 @@
 #include "replica.h"
 #include "ha/ha_types.h"
 #include "ha/orphaned_segments.h"
+#include "ha/standby_segment_table.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
 #include "kv_event/kv_event_publisher.h"
@@ -951,6 +952,44 @@ class MasterService {
         ReplicaID max_replica_id,
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
+    // --- Standby replay mode -------------------------------------------------
+    //
+    // A replaying MasterService builds its index directly from the OpLog with
+    // no workers, writer, metrics, or RPC. Promotion flips the same instance
+    // to serving in place, so failover never rebuilds StandbyObjectMetadata
+    // into Replica/ObjectMetadata the way RestoreFromStandbyStateCore does.
+    [[nodiscard]] bool IsStandbyReplayMode() const {
+        return replay_mode_.load(std::memory_order_acquire);
+    }
+
+    // Segment view maintained incrementally from SEGMENT_* entries and the
+    // baseline snapshot.
+    tl::expected<void, ErrorCode> ReplayLoadSegments(
+        const std::vector<StandbySegmentInfo>& segments);
+    tl::expected<void, ErrorCode> ReplaySegmentMount(
+        const StandbySegmentInfo& info);
+    tl::expected<void, ErrorCode> ReplaySegmentUpdate(
+        const StandbySegmentInfo& info);
+    void ReplaySegmentUnmount(const std::string& transport_endpoint);
+    std::vector<StandbySegmentInfo> ReplaySnapshotSegments() const;
+
+    // Apply one object publication/removal into the index. ReplayPublish
+    // replaces any existing object under the key (upsert); ReplayErase removes
+    // it. Both fail closed on a corrupt log (overlap, capacity, unknown
+    // segment) so the reader rebootstraps instead of serving a diverged index.
+    tl::expected<void, ErrorCode> ReplayPublish(const TenantId& tenant_id,
+                                                const std::string& key,
+                                                const MetadataPayload& payload);
+    tl::expected<void, ErrorCode> ReplayErase(const TenantId& tenant_id,
+                                              const std::string& key);
+
+    // Replay -> serving: re-init the OpLog writer for `view_version`, rebase
+    // metrics, and start the background workers. One-way; a demotion after a
+    // serving term destroys the instance and the standby controller builds a
+    // fresh replay one, so this never needs to run twice.
+    tl::expected<void, ErrorCode> PromoteReplayToServing(
+        ViewVersionId view_version);
+
     /**
      * @brief Restore lifecycle state machine (RFC #4700, slice 1).
      *
@@ -994,6 +1033,7 @@ class MasterService {
      */
     enum class RestoreLifecycleState {
         kConstructed,  // components built; workers admitted (see below)
+        kReplaying,    // standby replay: no workers, writer, metrics, or RPC
         kRecovering,   // HA promotion restore in flight; workers paused
         kReady,        // restore + durable repair done; serving not activated
         kServing,      // committed to normal operation; restore refused
@@ -1315,6 +1355,26 @@ class MasterService {
     void TaskCleanupThreadFunc();
     void WeightReconciliationThreadFunc();
     void JobDispatchThreadFunc();
+
+    // Replay mode helpers.
+    // Starts every background worker/thread once. Idempotent so promotion can
+    // call it after a demotion.
+    void StartServingWorkers();
+    // Re-accounts every replayed object/segment in MasterMetricManager exactly
+    // once. Idempotent.
+    void RebaseStandbyMetrics();
+    // Builds one Replica from a descriptor, binding memory replicas to the
+    // standby segment table. Returns nullopt when the descriptor is dropped on
+    // an unknown segment; a hard inconsistency (overlap, capacity, bad size)
+    // returns an error. Reports the memory buffer address/size through
+    // `out_address`/`out_size` (0 for non-memory replicas).
+    tl::expected<std::optional<Replica>, ErrorCode> BuildReplayReplica(
+        const TenantId& tenant_id, const std::string& key,
+        const Replica::Descriptor& desc, uint64_t object_size,
+        ClientSessionRegistry::RestoreBatch& owners, uintptr_t& out_address,
+        uint64_t& out_size);
+    // Advances Replica::next_id_ to at least id + 1. Never rolls back.
+    static void AdvanceReplicaNextId(ReplicaID id);
 
     // Internal data structures
     struct ObjectIdentity {
@@ -2007,6 +2067,16 @@ class MasterService {
                                     previous_media_hint);
         }
 
+        // Replay path: tears the held object down through the route primitive
+        // only, without the KV/metrics/task cleanup a serving erase performs.
+        // A replaying index never accounted for that state, so touching it
+        // would underflow gauges. The key stays held.
+        void TearDownForReplay() {
+            if (IsPublished()) {
+                guard_->TearDown();
+            }
+        }
+
         void EraseFromProcessing() {
             if (IsPublished()) {
                 guard_->state().is_processing = false;
@@ -2227,10 +2297,31 @@ class MasterService {
         uint64_t dynamic_replication_version_epoch,
         const std::vector<std::string>& target_segments);
 
-    const bool enable_oplog_;
+    // Toggled by replay <-> serving promotion: a replaying standby writes no
+    // OpLog, so this is false while replaying and true once serving.
+    std::atomic<bool> enable_oplog_;
     const bool weight_management_mutations_enabled_;
     const uint32_t oplog_batch_max_entries_;
     const uint64_t restore_repair_durable_timeout_ms_;
+
+    // Replay mode: true while this instance is a standby applying the OpLog
+    // directly into its index, false once promoted to serving. `replay_only_`
+    // is the constructor-time decision; a serving instance never demotes to a
+    // replay-only one.
+    const bool replay_only_;
+    std::atomic<bool> replay_mode_;
+    // Guards StartServingWorkers() against a second start after a demotion.
+    std::atomic<bool> serving_workers_started_{false};
+    // Standby segment table; non-null only for a replaying instance.
+    std::unique_ptr<StandbySegmentTable> standby_segment_table_;
+    // Placeholder NoF allocators bound to replayed NoF replicas, keyed by
+    // endpoint. Kept alive for as long as the replicas hold them.
+    std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>
+        replay_nof_allocators_;
+    // HA backend identity kept so promotion can build the OpLog writer without
+    // re-plumbing config.
+    const std::string ha_backend_type_;
+    const std::string ha_backend_connstring_;
 
     // cluster id for persistent sub directory
     const std::string cluster_id_;

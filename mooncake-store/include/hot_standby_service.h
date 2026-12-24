@@ -20,6 +20,7 @@
 #include "ha/snapshot/batch_oplog/capture.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "ha/standby_metadata_store.h"
+#include "master_config.h"
 #include "standby_state_machine.h"
 #include "types.h"
 
@@ -49,6 +50,12 @@ struct HotStandbyConfig {
 
     // When disabled, the standby starts empty without metadata replication.
     bool enable_oplog_following{true};
+
+    // Standby replay: keep a lightweight MasterService index and apply OpLog
+    // entries directly into it so promotion is a mode switch, not a rebuild.
+    // When true, `replay_service_config` builds that service.
+    bool enable_standby_replay{false};
+    WrappedMasterServiceConfig replay_service_config;
 
     int oplog_poll_interval_ms{1000};
     uint32_t batch_oplog_retry_timeout_sec{180};
@@ -156,6 +163,29 @@ class HotStandbyService {
     tl::expected<BatchOpLogPromotionHandoff, ErrorCode>
     PromoteAndDetachBatchOpLogStore();
 
+    // Replay-mode promotion: run the final catch-up and hand the built
+    // MasterService index to the supervisor for in-place serving.
+    struct ReplayPromotionHandoff {
+        std::unique_ptr<WrappedMasterService> replay_service;
+        DurablePrefix applied_cursor;
+        ViewVersionId producer_view_version{0};
+    };
+    tl::expected<ReplayPromotionHandoff, ErrorCode> PromoteReplayAndDetach();
+
+    // Replay-mode handoff: the replay MasterService stays owned by this
+    // service across Stop()/Start() unless TakeReplayService() hands it to the
+    // supervisor. RestoreReplayService() re-attaches it after a failed
+    // promotion.
+    WrappedMasterService* ReplayService() const { return replay_service_.get(); }
+    std::unique_ptr<WrappedMasterService> TakeReplayService() {
+        return std::move(replay_service_);
+    }
+    // Re-attach the replay index after a failed promotion and resume from
+    // `cursor` on the next Start().
+    void PreserveReplayBaseline(std::unique_ptr<WrappedMasterService> service,
+                                DurablePrefix cursor,
+                                ViewVersionId producer_view_version);
+
     /**
      * @brief Get the number of metadata entries in the local store
      */
@@ -246,6 +276,10 @@ class HotStandbyService {
     ErrorCode PrepareBootstrapBaselineLocked(uint64_t& baseline_seq_id);
     ErrorCode LoadSnapshotBaselineLocked(uint64_t& baseline_seq_id);
     ErrorCode LoadBatchOpLogSnapshotBaselineLocked(uint64_t& baseline_seq_id);
+    // Replay-mode equivalents: build the replay MasterService index from the
+    // snapshot baseline (fresh) or resume from the preserved cursor.
+    ErrorCode PrepareReplayBaselineLocked(uint64_t& baseline_seq_id);
+    ErrorCode LoadReplaySnapshotBaselineLocked(uint64_t& baseline_seq_id);
     ErrorCode StartOplogFollowingLocked(uint64_t baseline_seq_id);
     void ActivateSnapshotOnlyStandbyLocked(uint64_t baseline_seq_id);
     uint64_t GetLocalLastAppliedSequenceIdLocked() const;
@@ -280,6 +314,9 @@ class HotStandbyService {
     HotStandbyConfig config_;
 
     std::unique_ptr<StandbyMetadataStore> metadata_store_;
+    // Replay-mode MasterService index; non-null only when
+    // config_.enable_standby_replay. Promotion hands it to the supervisor.
+    std::unique_ptr<WrappedMasterService> replay_service_;
     std::shared_ptr<BatchOpLogSnapshotProvider> batch_oplog_snapshot_provider_;
 
     // OpLog replication components

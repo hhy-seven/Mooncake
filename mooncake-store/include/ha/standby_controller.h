@@ -14,6 +14,8 @@
 #include "types.h"
 
 namespace mooncake {
+class WrappedMasterService;
+
 namespace ha {
 
 /**
@@ -22,8 +24,9 @@ namespace ha {
  */
 struct PromotionContext {
     PromotionContext() = default;
-    PromotionContext(PromotionContext&&) = default;
+    PromotionContext(PromotionContext&&) noexcept;
     PromotionContext& operator=(PromotionContext&&) = default;
+    ~PromotionContext();
     PromotionContext(const PromotionContext&) = delete;
     PromotionContext& operator=(const PromotionContext&) = delete;
 
@@ -32,6 +35,11 @@ struct PromotionContext {
     std::vector<StandbySegmentInfo> segments;
     WeightMetadataSnapshot weight_metadata;
     std::unique_ptr<StandbyMetadataStore> metadata_store;
+    // Standby replay: the already-built MasterService index handed to the
+    // supervisor for in-place promotion. Null on the legacy metadata-store
+    // path.
+    std::unique_ptr<WrappedMasterService> replay_service;
+    bool replay_mode{false};
     DurablePrefix applied_cursor;
     ViewVersionId producer_view_version{0};
     ReplicaID max_replica_id{0};

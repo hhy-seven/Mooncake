@@ -389,6 +389,9 @@ DEFINE_bool(weight_management_oplog_capability_confirmed, false,
             "and lease entry types before enabling weight mutations");
 DEFINE_bool(enable_oplog_snapshot, false,
             "Enable standby batch OpLog snapshot production");
+DEFINE_bool(standby_replay_mode, false,
+            "Standby keeps a lightweight MasterService index and applies "
+            "OpLog entries directly into it (promotion is a mode switch)");
 DEFINE_uint64(weight_import_idle_timeout_ms, 5 * 60 * 1000,
               "Abort managed weight imports after this many milliseconds "
               "without accepted member writes");
@@ -696,6 +699,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("enable_oplog_snapshot",
                            &master_config.enable_oplog_snapshot,
                            FLAGS_enable_oplog_snapshot);
+    default_config.GetBool("standby_replay_mode",
+                           &master_config.standby_replay_mode,
+                           FLAGS_standby_replay_mode);
     default_config.GetUInt64("weight_import_idle_timeout_ms",
                              &master_config.weight_import_idle_timeout_ms,
                              FLAGS_weight_import_idle_timeout_ms);
@@ -1181,6 +1187,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.enable_oplog_snapshot = FLAGS_enable_oplog_snapshot;
+    }
+    if ((google::GetCommandLineFlagInfo("standby_replay_mode", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.standby_replay_mode = FLAGS_standby_replay_mode;
     }
     if ((google::GetCommandLineFlagInfo("weight_import_idle_timeout_ms",
                                         &info) &&

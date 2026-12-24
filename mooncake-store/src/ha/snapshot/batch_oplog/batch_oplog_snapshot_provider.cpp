@@ -122,10 +122,10 @@ bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments) {
     return true;
 }
 
-void CopyRegistry(const StandbySegmentRegistry& source,
+void CopyRegistry(const std::vector<StandbySegmentInfo>& source,
                   StandbySegmentRegistry& destination) {
     destination.Clear();
-    for (const auto& segment : source.GetAllSegments()) {
+    for (const auto& segment : source) {
         destination.OnSegmentMount(segment);
     }
 }
@@ -275,7 +275,7 @@ AttemptResult RestorePointer(
         owned_applier = std::make_unique<OpLogApplier>(&metadata, cluster_id);
         applier = owned_applier.get();
     }
-    applier->LoadSegmentRegistry(*decoded_segments);
+    applier->LoadSegments(*decoded_segments);
     const DurablePrefix baseline{.batch_id = descriptor.last_included_batch_id,
                                  .last_seq = descriptor.last_included_seq};
     applier->Recover(baseline.last_seq);
@@ -332,7 +332,7 @@ AttemptResult RestorePointer(
     if (!metadata.ValidateReplicaIds(live_max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
+    CopyRegistry(applier->SnapshotSegments(), registry);
     uint64_t chunk_bytes = 0;
     for (const auto& chunk : manifest.object_chunks)
         chunk_bytes += chunk.stored_size;
@@ -369,7 +369,7 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
         applier = owned_applier.get();
     }
     applier->Recover(0);
-    applier->LoadSegmentRegistry({});
+    applier->LoadSegments({});
     OpLogBatchStorage storage(cluster_id, backend);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);
@@ -386,7 +386,7 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
     if (!metadata.ValidateReplicaIds(max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
+    CopyRegistry(applier->SnapshotSegments(), registry);
     replay.value.max_replica_id = max_replica_id;
     replay.value.last_applied_seq = replay.value.last_included_seq;
     replay.value.last_applied_batch_id = replay.value.last_included_batch_id;
@@ -479,7 +479,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         registry.Clear();
         if (applier != nullptr) {
             applier->Recover(0);
-            applier->LoadSegmentRegistry({});
+            applier->LoadSegments({});
         }
         if (attempt.disposition == AttemptDisposition::kInfrastructure) {
             return tl::make_unexpected(attempt.error);

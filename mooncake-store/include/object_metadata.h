@@ -59,6 +59,9 @@ struct ObjectMetadata {
 
     // RAII-style metric management
     ~ObjectMetadata() {
+        if (!account_metrics_) {
+            return;
+        }
         MasterMetricManager::instance().dec_key_count(1);
         if (soft_pin_timeout) {
             MasterMetricManager::instance().dec_soft_pin_key_count(1);
@@ -76,7 +79,8 @@ struct ObjectMetadata {
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
                    std::string group_id_ = "", TenantId tenant_id_ = TenantId(),
                    std::string user_key_ = {},
-                   std::string residency_affinity_id_ = "")
+                   std::string residency_affinity_id_ = "",
+                   bool account_metrics = true)
         : client_id(client_id_),
           put_start_time(put_start_time_),
           data_type(data_type_),
@@ -85,13 +89,36 @@ struct ObjectMetadata {
           tenant_id(std::move(tenant_id_)),
           user_key(std::move(user_key_)),
           soft_pin_timeout(std::move(committed_soft_pin_timeout)),
-          hard_pinned(enable_hard_pin) {
+          hard_pinned(enable_hard_pin),
+          account_metrics_(account_metrics) {
         parts_.emplace_back(value_length, std::move(reps));
+        if (account_metrics_) {
+            MasterMetricManager::instance().inc_key_count(1);
+            if (soft_pin_timeout) {
+                MasterMetricManager::instance().inc_soft_pin_key_count(1);
+            }
+            MasterMetricManager::instance().observe_value_size(value_length);
+        }
+    }
+
+    // Standby replay constructs objects without counting them so a sync
+    // follower does not perturb the serving metrics. Promotion rebases each
+    // object exactly once through this idempotent hook, keeping inc/dec
+    // symmetric across replay -> serving -> replay cycles.
+    void EnableAccounting() {
+        if (account_metrics_) {
+            return;
+        }
+        SpinLocker locker(&lock);
         MasterMetricManager::instance().inc_key_count(1);
         if (soft_pin_timeout) {
             MasterMetricManager::instance().inc_soft_pin_key_count(1);
         }
-        MasterMetricManager::instance().observe_value_size(value_length);
+        account_metrics_ = true;
+        if (!parts_.empty()) {
+            MasterMetricManager::instance().observe_value_size(
+                parts_.front().length());
+        }
     }
 
     ObjectMetadata(const ObjectMetadata&) = delete;
@@ -160,6 +187,9 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
+    // False only for objects built while a standby replays OpLog into a
+    // non-serving index; EnableAccounting() flips it once at promotion.
+    bool account_metrics_{true};
 
     struct DynamicReplicaRecord {
         std::chrono::system_clock::time_point created_at;

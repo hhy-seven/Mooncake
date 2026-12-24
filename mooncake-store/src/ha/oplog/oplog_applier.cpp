@@ -2,6 +2,8 @@
 
 #include <glog/logging.h>
 
+#include <utility>
+
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
 #include "ha/oplog/oplog_types.h"
@@ -31,19 +33,79 @@ bool MatchesWeightTenantAndKey(const OpLogEntry& entry,
 
 }  // namespace
 
-OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
+// --- StandbyMetadataStoreTarget --------------------------------------------
+
+StandbyMetadataStoreTarget::StandbyMetadataStoreTarget(
+    MetadataStore* metadata_store)
+    : metadata_store_(metadata_store) {
+    if (metadata_store_ == nullptr) {
+        LOG(FATAL) << "StandbyMetadataStoreTarget: metadata_store cannot be null";
+    }
+}
+
+bool StandbyMetadataStoreTarget::PutMetadata(
+    const std::string& tenant_id, const std::string& key,
+    const StandbyObjectMetadata& metadata) {
+    return metadata_store_->PutMetadata(tenant_id, key, metadata);
+}
+
+bool StandbyMetadataStoreTarget::Remove(const std::string& tenant_id,
+                                        const std::string& key) {
+    return metadata_store_->Remove(tenant_id, key);
+}
+
+void StandbyMetadataStoreTarget::OnSegmentMount(
+    const StandbySegmentInfo& info) {
+    segment_registry_.OnSegmentMount(info);
+}
+
+void StandbyMetadataStoreTarget::OnSegmentUpdate(
+    const StandbySegmentInfo& info) {
+    segment_registry_.OnSegmentUpdate(info);
+}
+
+void StandbyMetadataStoreTarget::OnSegmentUnmount(
+    const std::string& transport_endpoint) {
+    segment_registry_.OnSegmentUnmount(transport_endpoint);
+}
+
+std::vector<StandbySegmentInfo> StandbyMetadataStoreTarget::SnapshotSegments()
+    const {
+    return segment_registry_.GetAllSegments();
+}
+
+void StandbyMetadataStoreTarget::LoadSegments(
+    const std::vector<StandbySegmentInfo>& segments) {
+    segment_registry_.Clear();
+    for (const auto& seg : segments) {
+        segment_registry_.OnSegmentMount(seg);
+    }
+}
+
+MetadataStore& StandbyMetadataStoreTarget::weight_metadata_store() {
+    return *metadata_store_;
+}
+
+// --- OpLogApplier ----------------------------------------------------------
+
+OpLogApplier::OpLogApplier(std::unique_ptr<OpLogApplyTarget> target,
                            const std::string& cluster_id)
-    : metadata_store_(metadata_store),
+    : target_(std::move(target)),
       cluster_id_(cluster_id),
       expected_sequence_id_(1) {
-    if (metadata_store_ == nullptr) {
-        LOG(FATAL) << "OpLogApplier: metadata_store cannot be null";
+    if (target_ == nullptr) {
+        LOG(FATAL) << "OpLogApplier: target cannot be null";
     }
     if (!NormalizeAndValidateClusterId(cluster_id_)) {
         LOG(FATAL) << "Invalid cluster_id for OpLogApplier: '" << cluster_id_
                    << "'. Allowed chars: [A-Za-z0-9_.-], max_len=128.";
     }
 }
+
+OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
+                           const std::string& cluster_id)
+    : OpLogApplier(std::make_unique<StandbyMetadataStoreTarget>(metadata_store),
+                   cluster_id) {}
 
 bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
     // Basic DoS protection: validate key/payload sizes before parsing/applying.
@@ -85,7 +147,7 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
     bool applied = true;
     switch (entry.op_type) {
         case OpType::PUT_END:
-            ApplyPutEnd(entry);
+            applied = ApplyPutEnd(entry);
             break;
         case OpType::PUT_REVOKE:
             ApplyPutRevoke(entry);
@@ -157,7 +219,7 @@ void OpLogApplier::Recover(uint64_t last_applied_sequence_id) {
               << expected_sequence_id_.load();
 }
 
-void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
+bool OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
     // Payload contains serialized metadata (replicas, size, etc.) in JSON
     // format. Deserialize the payload immediately and store structured
     // metadata. This allows Standby to serve requests immediately after
@@ -169,13 +231,14 @@ void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
                      << entry.object_key
                      << ", sequence_id=" << entry.sequence_id;
         StandbyObjectMetadata empty_metadata;
-        if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                          empty_metadata)) {
+        if (!target_->PutMetadata(entry.tenant_id, entry.object_key,
+                                  empty_metadata)) {
             LOG(ERROR) << "OpLogApplier: failed to PutMetadata key="
                        << entry.object_key
                        << ", sequence_id=" << entry.sequence_id;
+            return false;
         }
-        return;
+        return true;
     }
 
     // Deserialize payload using struct_pack (msgpack binary format)
@@ -188,24 +251,26 @@ void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
                    << ", error_code=" << static_cast<int>(result);
         // Fallback to empty metadata if parsing fails
         StandbyObjectMetadata empty_metadata;
-        metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                     empty_metadata);
-        return;
+        return target_->PutMetadata(entry.tenant_id, entry.object_key,
+                                    empty_metadata);
     }
 
     // Convert to StandbyObjectMetadata and store
     StandbyObjectMetadata metadata = payload.ToStandbyMetadata();
 
-    if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                      metadata)) {
+    if (!target_->PutMetadata(entry.tenant_id, entry.object_key, metadata)) {
         LOG(ERROR) << "OpLogApplier: failed to PutMetadata key="
                    << entry.object_key << ", sequence_id=" << entry.sequence_id;
-    } else {
-        VLOG(1) << "OpLogApplier: applied PUT_END, key=" << entry.object_key
-                << ", sequence_id=" << entry.sequence_id
-                << ", replicas=" << metadata.replicas.size()
-                << ", size=" << metadata.size;
+        // A replay target reports an index inconsistency (overlap, capacity,
+        // or an unknown segment) here; failing the apply makes the reader
+        // rebootstrap instead of serving a diverged index.
+        return false;
     }
+    VLOG(1) << "OpLogApplier: applied PUT_END, key=" << entry.object_key
+            << ", sequence_id=" << entry.sequence_id
+            << ", replicas=" << metadata.replicas.size()
+            << ", size=" << metadata.size;
+    return true;
 }
 
 void OpLogApplier::ApplyPutRevoke(const OpLogEntry& entry) {
@@ -213,7 +278,7 @@ void OpLogApplier::ApplyPutRevoke(const OpLogEntry& entry) {
     // (but the key itself may still exist if there are other replicas).
     // Current implementation removes the entire key; if we later support
     // partial replica revocation this logic will need to be refined.
-    if (!metadata_store_->Remove(entry.tenant_id, entry.object_key)) {
+    if (!target_->Remove(entry.tenant_id, entry.object_key)) {
         LOG(WARNING) << "OpLogApplier: failed to Remove key="
                      << entry.object_key
                      << " in PUT_REVOKE, sequence_id=" << entry.sequence_id
@@ -225,7 +290,7 @@ void OpLogApplier::ApplyPutRevoke(const OpLogEntry& entry) {
 }
 
 void OpLogApplier::ApplyRemove(const OpLogEntry& entry) {
-    if (!metadata_store_->Remove(entry.tenant_id, entry.object_key)) {
+    if (!target_->Remove(entry.tenant_id, entry.object_key)) {
         LOG(WARNING) << "OpLogApplier: failed to Remove key="
                      << entry.object_key
                      << ", sequence_id=" << entry.sequence_id
@@ -237,6 +302,7 @@ void OpLogApplier::ApplyRemove(const OpLogEntry& entry) {
 }
 
 bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
+    MetadataStore& store = target_->weight_metadata_store();
     static_assert(struct_pack::get_type_code<WeightMetadataUpsertOp>() !=
                   struct_pack::get_type_code<WeightRevisionMetadata>());
     WeightMetadataUpsertOp upsert;
@@ -271,7 +337,7 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
           upsert.operation->processed_members >
               upsert.operation->total_members ||
           (!upsert.operation->cursor.empty() &&
-           !IsValidWeightComponent(upsert.operation->cursor)))) ||
+           !IsValidWeightComponent(upsert.operation->cursor))) ||
         (next.operation == WeightOperationState::NONE &&
          upsert.operation.has_value() &&
          (upsert.operation->identity != next.identity ||
@@ -288,11 +354,10 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
         return false;
     }
     auto publish = [&]() {
-        return metadata_store_->PutWeightMetadataAndOperation(next,
-                                                              upsert.operation);
+        return store.PutWeightMetadataAndOperation(next, upsert.operation);
     };
     const auto tombstone =
-        metadata_store_->GetWeightMetadataTombstoneGeneration(next.identity);
+        store.GetWeightMetadataTombstoneGeneration(next.identity);
     if (tombstone.has_value()) {
         LOG(ERROR) << "OpLogApplier: weight metadata is fenced by tombstone, "
                    << "key=" << entry.object_key
@@ -300,7 +365,7 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
         return false;
     }
 
-    const auto current = metadata_store_->GetWeightMetadata(next.identity);
+    const auto current = store.GetWeightMetadata(next.identity);
     if (!current.has_value()) {
         if (upsert.operation.has_value() &&
             upsert.operation->message == kWeightOperationCancelledMessage) {
@@ -322,8 +387,8 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
     if (*current == next) {
         if (upsert.operation.has_value() &&
             upsert.operation->message == kWeightOperationCancelledMessage) {
-            if (metadata_store_->GetWeightOperation(
-                    upsert.operation->operation_id) != upsert.operation) {
+            if (store.GetWeightOperation(upsert.operation->operation_id) !=
+                upsert.operation) {
                 LOG(ERROR) << "OpLogApplier: cancellation duplicate operation "
                               "mismatch, "
                            << "key=" << entry.object_key
@@ -335,14 +400,14 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
             return true;
         }
         return !upsert.operation.has_value() ||
-               metadata_store_->GetWeightOperation(
-                   upsert.operation->operation_id) == upsert.operation ||
+               store.GetWeightOperation(upsert.operation->operation_id) ==
+                   upsert.operation ||
                publish();
     }
     if (upsert.operation.has_value() &&
         upsert.operation->message == kWeightOperationCancelledMessage) {
         const auto previous =
-            metadata_store_->GetWeightOperation(upsert.operation->operation_id);
+            store.GetWeightOperation(upsert.operation->operation_id);
         if (!previous ||
             current->operation_id != upsert.operation->operation_id ||
             current->operation != previous->operation ||
@@ -387,6 +452,7 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
 }
 
 bool OpLogApplier::ApplyWeightMetadataDelete(const OpLogEntry& entry) {
+    MetadataStore& store = target_->weight_metadata_store();
     WeightMetadataDeleteOp deletion;
     if (struct_pack::deserialize_to(deletion, entry.payload) !=
             struct_pack::errc::ok ||
@@ -398,11 +464,10 @@ bool OpLogApplier::ApplyWeightMetadataDelete(const OpLogEntry& entry) {
         return false;
     }
 
-    const auto current = metadata_store_->GetWeightMetadata(deletion.identity);
+    const auto current = store.GetWeightMetadata(deletion.identity);
     if (!current.has_value()) {
         const auto tombstone =
-            metadata_store_->GetWeightMetadataTombstoneGeneration(
-                deletion.identity);
+            store.GetWeightMetadataTombstoneGeneration(deletion.identity);
         return tombstone.has_value() &&
                *tombstone == deletion.metadata_generation;
     }
@@ -413,11 +478,12 @@ bool OpLogApplier::ApplyWeightMetadataDelete(const OpLogEntry& entry) {
                    << ", delete_generation=" << deletion.metadata_generation;
         return false;
     }
-    return metadata_store_->RemoveWeightMetadata(deletion.identity,
-                                                 deletion.metadata_generation);
+    return store.RemoveWeightMetadata(deletion.identity,
+                                      deletion.metadata_generation);
 }
 
 bool OpLogApplier::ApplyWeightLeaseUpsert(const OpLogEntry& entry) {
+    MetadataStore& store = target_->weight_metadata_store();
     WeightRevisionLease next;
     if (struct_pack::deserialize_to(next, entry.payload) !=
             struct_pack::errc::ok ||
@@ -431,14 +497,14 @@ bool OpLogApplier::ApplyWeightLeaseUpsert(const OpLogEntry& entry) {
                    << entry.object_key << ", sequence_id=" << entry.sequence_id;
         return false;
     }
-    if (metadata_store_->GetWeightLeaseTombstone(next.lease_id).has_value()) {
+    if (store.GetWeightLeaseTombstone(next.lease_id).has_value()) {
         LOG(ERROR) << "OpLogApplier: weight lease is fenced by tombstone, id="
                    << next.lease_id;
         return false;
     }
-    const auto current = metadata_store_->GetWeightLease(next.lease_id);
+    const auto current = store.GetWeightLease(next.lease_id);
     if (!current.has_value()) {
-        const auto revision = metadata_store_->GetWeightMetadata(next.identity);
+        const auto revision = store.GetWeightMetadata(next.identity);
         if (!revision.has_value() ||
             revision->metadata_generation != next.fenced_metadata_generation) {
             LOG(ERROR)
@@ -446,7 +512,7 @@ bool OpLogApplier::ApplyWeightLeaseUpsert(const OpLogEntry& entry) {
                 << "id=" << next.lease_id;
             return false;
         }
-        return metadata_store_->PutWeightLease(next);
+        return store.PutWeightLease(next);
     }
     if (*current == next) {
         return true;
@@ -459,7 +525,7 @@ bool OpLogApplier::ApplyWeightLeaseUpsert(const OpLogEntry& entry) {
                    << next.lease_id;
         return false;
     }
-    const auto revision = metadata_store_->GetWeightMetadata(next.identity);
+    const auto revision = store.GetWeightMetadata(next.identity);
     if (!revision.has_value() ||
         revision->metadata_generation < next.fenced_metadata_generation) {
         LOG(ERROR) << "OpLogApplier: renewed weight lease references missing "
@@ -467,10 +533,11 @@ bool OpLogApplier::ApplyWeightLeaseUpsert(const OpLogEntry& entry) {
                    << next.lease_id;
         return false;
     }
-    return metadata_store_->PutWeightLease(next);
+    return store.PutWeightLease(next);
 }
 
 bool OpLogApplier::ApplyWeightLeaseDelete(const OpLogEntry& entry) {
+    MetadataStore& store = target_->weight_metadata_store();
     WeightLeaseDeleteOp deletion;
     if (struct_pack::deserialize_to(deletion, entry.payload) !=
             struct_pack::errc::ok ||
@@ -483,10 +550,10 @@ bool OpLogApplier::ApplyWeightLeaseDelete(const OpLogEntry& entry) {
                    << entry.object_key << ", sequence_id=" << entry.sequence_id;
         return false;
     }
-    const auto current = metadata_store_->GetWeightLease(deletion.lease_id);
+    const auto current = store.GetWeightLease(deletion.lease_id);
     if (!current.has_value()) {
         const auto tombstone =
-            metadata_store_->GetWeightLeaseTombstone(deletion.lease_id);
+            store.GetWeightLeaseTombstone(deletion.lease_id);
         return tombstone.has_value() &&
                tombstone->identity == deletion.identity &&
                tombstone->fenced_metadata_generation ==
@@ -499,21 +566,17 @@ bool OpLogApplier::ApplyWeightLeaseDelete(const OpLogEntry& entry) {
                    << deletion.lease_id;
         return false;
     }
-    return metadata_store_->RemoveWeightLease(
-        deletion.lease_id, deletion.identity,
-        deletion.fenced_metadata_generation);
+    return store.RemoveWeightLease(deletion.lease_id, deletion.identity,
+                                   deletion.fenced_metadata_generation);
 }
 
-const StandbySegmentRegistry& OpLogApplier::GetSegmentRegistry() const {
-    return segment_registry_;
+std::vector<StandbySegmentInfo> OpLogApplier::SnapshotSegments() const {
+    return target_->SnapshotSegments();
 }
 
-void OpLogApplier::LoadSegmentRegistry(
+void OpLogApplier::LoadSegments(
     const std::vector<StandbySegmentInfo>& segments) {
-    segment_registry_.Clear();
-    for (const auto& seg : segments) {
-        segment_registry_.OnSegmentMount(seg);
-    }
+    target_->LoadSegments(segments);
 }
 
 void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
@@ -530,7 +593,7 @@ void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
     info.capacity = op.capacity;
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
-    segment_registry_.OnSegmentMount(info);
+    target_->OnSegmentMount(info);
 }
 
 void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
@@ -541,7 +604,7 @@ void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
                    << entry.object_key;
         return;
     }
-    segment_registry_.OnSegmentUnmount(op.transport_endpoint);
+    target_->OnSegmentUnmount(op.transport_endpoint);
 }
 
 void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
@@ -558,7 +621,7 @@ void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
     info.capacity = op.capacity;
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
-    segment_registry_.OnSegmentUpdate(info);
+    target_->OnSegmentUpdate(info);
 }
 
 }  // namespace mooncake

@@ -129,6 +129,9 @@ struct MasterConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    // Standby replay: keep a lightweight MasterService index and apply OpLog
+    // entries directly into it so promotion is a mode switch, not a rebuild.
+    bool standby_replay_mode = false;
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -267,6 +270,9 @@ class MasterServiceSupervisorConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    // Standby replay: keep a lightweight MasterService index and apply OpLog
+    // entries directly into it so promotion is a mode switch, not a rebuild.
+    bool standby_replay_mode = false;
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -409,6 +415,7 @@ class MasterServiceSupervisorConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        standby_replay_mode = config.standby_replay_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -593,6 +600,9 @@ class WrappedMasterServiceConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    // Standby replay: keep a lightweight MasterService index and apply OpLog
+    // entries directly into it so promotion is a mode switch, not a rebuild.
+    bool standby_replay_mode = false;
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -692,6 +702,7 @@ class WrappedMasterServiceConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        standby_replay_mode = config.standby_replay_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -819,6 +830,7 @@ class WrappedMasterServiceConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        standby_replay_mode = config.standby_replay_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -1265,6 +1277,9 @@ class MasterServiceConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    // Standby replay: keep a lightweight MasterService index and apply OpLog
+    // entries directly into it so promotion is a mode switch, not a rebuild.
+    bool standby_replay_mode = false;
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -1360,6 +1375,7 @@ class MasterServiceConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        standby_replay_mode = config.standby_replay_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;

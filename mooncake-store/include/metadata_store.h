@@ -134,6 +134,23 @@ struct MetadataPayload {
     }
 };
 
+// The inverse of MetadataPayload::ToStandbyMetadata, used by the standby
+// replay target to publish an OpLog-applied object straight into the
+// MasterService index.
+inline MetadataPayload ToMetadataPayload(const StandbyObjectMetadata& meta) {
+    MetadataPayload payload;
+    payload.client_id = meta.client_id;
+    payload.size = meta.size;
+    payload.replicas = meta.replicas;
+    payload.group_id = meta.group_id;
+    payload.data_type = meta.data_type;
+    payload.hard_pinned = meta.hard_pinned.value_or(false);
+    payload.session_id = meta.session_id;
+    payload.object_checksum = meta.object_checksum;
+    payload.residency_affinity_id = meta.residency_affinity_id;
+    return payload;
+}
+
 /**
  * Thread-safe registry of segments known to standby.
  * Maintained by applying SEGMENT_MOUNT/UNMOUNT/UPDATE OpLog events.

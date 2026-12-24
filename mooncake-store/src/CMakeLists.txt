@@ -77,6 +77,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/kv/ha_kv_backend_factory.cpp
     ha/standby_controller.cpp
     ha/standby_metadata_store.cpp
+    ha/standby_segment_table.cpp
     ha/snapshot/batch_oplog/codec.cpp
     ha/snapshot/batch_oplog/metadata.cpp
     ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.cpp
@@ -98,6 +99,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/ordered_oplog_writer.cpp
     ha/oplog/oplog_test_failpoint.cpp
     ha/oplog/oplog_applier.cpp
+    ha/oplog/master_service_replay_target.cpp
     hot_standby_service.cpp
     metadata_store.cpp
     standby_state_machine.cpp
