@@ -21,7 +21,9 @@ namespace ha {
 
 // Out-of-line because PromotionContext owns a WrappedMasterService, which the
 // header only forward-declares.
+PromotionContext::PromotionContext() = default;
 PromotionContext::PromotionContext(PromotionContext&&) noexcept = default;
+PromotionContext& PromotionContext::operator=(PromotionContext&&) = default;
 PromotionContext::~PromotionContext() = default;
 
 namespace {

@@ -155,6 +155,10 @@ class OpLogApplier {
      */
     void ApplyRemove(const OpLogEntry& entry);
 
+    void ApplySegmentMount(const OpLogEntry& entry);
+    void ApplySegmentUnmount(const OpLogEntry& entry);
+    void ApplySegmentUpdate(const OpLogEntry& entry);
+
     bool ApplyWeightMetadataUpsert(const OpLogEntry& entry);
     bool ApplyWeightMetadataDelete(const OpLogEntry& entry);
     bool ApplyWeightLeaseUpsert(const OpLogEntry& entry);

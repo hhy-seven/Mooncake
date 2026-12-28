@@ -64,6 +64,10 @@ HotStandbyService::~HotStandbyService() {
     }
 }
 
+std::unique_ptr<WrappedMasterService> HotStandbyService::TakeReplayService() {
+     return std::move(replay_service_);
+}
+
 ErrorCode HotStandbyService::Start(const std::string& primary_address,
                                    const std::string& oplog_endpoints,
                                    const std::string& cluster_id) {

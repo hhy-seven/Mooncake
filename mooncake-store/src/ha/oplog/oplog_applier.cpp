@@ -337,7 +337,7 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
           upsert.operation->processed_members >
               upsert.operation->total_members ||
           (!upsert.operation->cursor.empty() &&
-           !IsValidWeightComponent(upsert.operation->cursor))) ||
+           !IsValidWeightComponent(upsert.operation->cursor)))) ||
         (next.operation == WeightOperationState::NONE &&
          upsert.operation.has_value() &&
          (upsert.operation->identity != next.identity ||

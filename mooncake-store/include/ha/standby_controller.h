@@ -23,9 +23,9 @@ namespace ha {
  * Contains everything needed to restore primary's state.
  */
 struct PromotionContext {
-    PromotionContext() = default;
+    PromotionContext();
     PromotionContext(PromotionContext&&) noexcept;
-    PromotionContext& operator=(PromotionContext&&) = default;
+    PromotionContext& operator=(PromotionContext&&);
     ~PromotionContext();
     PromotionContext(const PromotionContext&) = delete;
     PromotionContext& operator=(const PromotionContext&) = delete;

@@ -28,6 +28,7 @@ namespace mooncake {
 
 // Forward declarations
 class MasterService;
+class WrappedMasterService;
 class HaKvBackend;
 class OpLogBatchStandbyReader;
 enum class OpLogBatchStandbyPollDisposition;
@@ -177,9 +178,7 @@ class HotStandbyService {
     // supervisor. RestoreReplayService() re-attaches it after a failed
     // promotion.
     WrappedMasterService* ReplayService() const { return replay_service_.get(); }
-    std::unique_ptr<WrappedMasterService> TakeReplayService() {
-        return std::move(replay_service_);
-    }
+    std::unique_ptr<WrappedMasterService> TakeReplayService();
     // Re-attach the replay index after a failed promotion and resume from
     // `cursor` on the next Start().
     void PreserveReplayBaseline(std::unique_ptr<WrappedMasterService> service,
