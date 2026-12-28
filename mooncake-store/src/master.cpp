@@ -408,6 +408,9 @@ DEFINE_uint32(oplog_batch_max_entries, 1024,
               "batch-record OpLog waiting batch.");
 DEFINE_uint32(batch_oplog_retry_timeout_sec, 180,
               "Maximum time to retry transient batch OpLog standby errors.");
+DEFINE_uint32(promotion_catch_up_deadline_ms, 3000,
+              "Fixed catch-up budget for best-effort replay promotion; on "
+              "timeout the standby promotes with a gap to the durable OpLog.");
 
 DEFINE_string(memory_allocator, "offset",
               "Memory allocator for global segments, cachelib | offset");
@@ -721,6 +724,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("batch_oplog_retry_timeout_sec",
                              &master_config.batch_oplog_retry_timeout_sec,
                              FLAGS_batch_oplog_retry_timeout_sec);
+    default_config.GetUInt32("promotion_catch_up_deadline_ms",
+                             &master_config.promotion_catch_up_deadline_ms,
+                             FLAGS_promotion_catch_up_deadline_ms);
     default_config.GetString("root_fs_dir", &master_config.root_fs_dir,
                              FLAGS_root_fs_dir);
     default_config.GetInt64("global_file_segment_size",
@@ -1234,6 +1240,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.batch_oplog_retry_timeout_sec =
             FLAGS_batch_oplog_retry_timeout_sec;
+    }
+    if ((google::GetCommandLineFlagInfo("promotion_catch_up_deadline_ms",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.promotion_catch_up_deadline_ms =
+            FLAGS_promotion_catch_up_deadline_ms;
     }
     if ((google::GetCommandLineFlagInfo("root_fs_dir", &info) &&
          !info.is_default) ||

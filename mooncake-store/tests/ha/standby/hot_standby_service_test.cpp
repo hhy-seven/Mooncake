@@ -1030,6 +1030,50 @@ TEST_F(PromotionCatchUpTest, FailsPromotionWhenTargetBatchUnreadable) {
     EXPECT_EQ(StandbyState::FAILED, service_->GetState());
 }
 
+TEST_F(PromotionCatchUpTest, ReplayBestEffortPromotionSucceedsAfterDeadline) {
+    // Applied reaches 1, then the durable prefix moves to 2 while the backend
+    // becomes unreadable, so final catch-up cannot apply batch 2. The replay
+    // best-effort policy must promote anyway, leaving the gap to the writer.
+    config_.enable_standby_replay = true;
+    config_.promotion_catch_up_deadline_ms = 20;
+    config_.replay_service_config.standby_replay_mode = true;
+    config_.replay_service_config.cluster_id = cluster_id_;
+    config_.replay_service_config.default_kv_lease_ttl = 5000;
+    config_.replay_service_config.enable_metric_reporting = false;
+
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                  EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
+
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetCatchUpBatchKvBackendForTesting(batch_backend_);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_EQ(StandbyState::WATCHING, service_->GetState());
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
+
+    // Advance the durable prefix without letting the follower apply it: Put
+    // does not consult the injected read error, while every Get now fails with
+    // a retryable error so the final catch-up can only spin until its budget.
+    batch_backend_->SetGetError(ErrorCode::ETCD_OPERATION_ERROR);
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 2, .last_seq = 2})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 2),
+                                  EncodeOpLogBatchRecord(MakeBatch(2, 2, 2))));
+
+    auto handoff = service_->PromoteReplayAndDetach();
+    ASSERT_TRUE(handoff.has_value()) << toString(handoff.error());
+    EXPECT_EQ(1u, handoff->applied_cursor.last_seq);
+    EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

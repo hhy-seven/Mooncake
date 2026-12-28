@@ -60,6 +60,10 @@ struct HotStandbyConfig {
 
     int oplog_poll_interval_ms{1000};
     uint32_t batch_oplog_retry_timeout_sec{180};
+    // Replay best-effort promotion: a fixed total catch-up budget. When it
+    // expires the promotion proceeds with a gap between the applied index and
+    // the durable OpLog prefix (the writer still starts at prefix + 1).
+    uint32_t promotion_catch_up_deadline_ms{3000};
 };
 
 /**
@@ -268,8 +272,14 @@ class HotStandbyService {
 
    private:
     enum class PromotionCatchUpPolicy {
+        // Fixed 30s total budget; timeout fails the promotion.
         kLegacyTotalDeadline,
+        // Fail after no progress for batch_oplog_retry_timeout_sec.
         kBoundedNoProgress,
+        // Fixed promotion_catch_up_deadline_ms total budget; on timeout the
+        // promotion proceeds anyway, accepting a gap between the applied index
+        // and the durable OpLog prefix. Replay promotion only.
+        kBestEffortFixedDeadline,
     };
 
     ErrorCode PrepareBootstrapBaselineLocked(uint64_t& baseline_seq_id);

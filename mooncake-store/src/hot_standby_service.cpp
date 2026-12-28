@@ -653,14 +653,40 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
         std::chrono::seconds(config_.batch_oplog_retry_timeout_sec);
     const auto legacy_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const bool best_effort =
+        policy == PromotionCatchUpPolicy::kBestEffortFixedDeadline;
+    const auto best_effort_deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(config_.promotion_catch_up_deadline_ms);
     auto last_progress = std::chrono::steady_clock::now();
     auto retry_delay = initial_retry_delay;
+    std::optional<DurablePrefix> last_observed_prefix;
+    // Best-effort promotion: give up on the remaining gap and let the
+    // promotion proceed. The index stays at its applied position while the
+    // OpLog writer resumes from the durable prefix, so the skipped entries
+    // are lost.
+    const auto finish_best_effort = [&](const char* reason) {
+        LOG(WARNING) << "Best-effort promotion catch-up stopped (" << reason
+                     << "): applied_seq="
+                     << GetLocalLastAppliedSequenceIdLocked()
+                     << ", durable_prefix_last_seq="
+                     << (last_observed_prefix
+                             ? std::to_string(last_observed_prefix->last_seq)
+                             : std::string("<absent>"))
+                     << ", budget_ms="
+                     << config_.promotion_catch_up_deadline_ms
+                     << ". Promoting with a gap; the OpLog writer will resume "
+                        "from the durable prefix.";
+        return ErrorCode::OK;
+    };
     auto wait_to_retry = [&] {
         const auto now = std::chrono::steady_clock::now();
-        const auto deadline =
-            policy == PromotionCatchUpPolicy::kLegacyTotalDeadline
-                ? legacy_deadline
-                : last_progress + no_progress_timeout;
+        auto deadline = last_progress + no_progress_timeout;
+        if (policy == PromotionCatchUpPolicy::kLegacyTotalDeadline) {
+            deadline = legacy_deadline;
+        } else if (best_effort) {
+            deadline = best_effort_deadline;
+        }
         if (now >= deadline) {
             return false;
         }
@@ -675,10 +701,17 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
             std::chrono::steady_clock::now() >= legacy_deadline) {
             return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
         }
+        if (best_effort &&
+            std::chrono::steady_clock::now() >= best_effort_deadline) {
+            return finish_best_effort("fixed deadline");
+        }
         const uint64_t expected_before =
             oplog_applier_->GetExpectedSequenceId();
         const auto cursor_before = reader->GetLastAppliedDurablePrefix();
         auto result = reader->PollOnce();
+        if (result.durable_prefix_present) {
+            last_observed_prefix = result.durable_prefix;
+        }
         const uint64_t expected_after = oplog_applier_->GetExpectedSequenceId();
         const auto cursor_after = reader->GetLastAppliedDurablePrefix();
         const bool made_progress =
@@ -694,6 +727,11 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
             if (result.disposition !=
                     OpLogBatchStandbyPollDisposition::RETRYABLE ||
                 !wait_to_retry()) {
+                if (best_effort &&
+                    result.disposition ==
+                        OpLogBatchStandbyPollDisposition::RETRYABLE) {
+                    return finish_best_effort("retry budget exhausted");
+                }
                 return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
             }
             continue;
@@ -708,6 +746,9 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
             return ErrorCode::OK;
         }
         if (!made_progress && !wait_to_retry()) {
+            if (best_effort) {
+                return finish_best_effort("no progress");
+            }
             return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
         }
     }
@@ -1027,7 +1068,8 @@ HotStandbyService::PromoteReplayAndDetach() {
 
     const uint64_t current_applied_seq_id = GetSyncStatus().applied_seq_id;
     ErrorCode err = PreparePromotionLocked(
-        current_applied_seq_id, PromotionCatchUpPolicy::kBoundedNoProgress);
+        current_applied_seq_id,
+        PromotionCatchUpPolicy::kBestEffortFixedDeadline);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -1038,12 +1080,23 @@ HotStandbyService::PromoteReplayAndDetach() {
         batch_standby_reader_
             ? batch_standby_reader_->GetLastAppliedDurablePrefix()
             : std::nullopt;
-    if (!applied_cursor && latest_applied_seq_id == 0) {
-        applied_cursor = DurablePrefix{};
+    if (!applied_cursor) {
+        if (latest_applied_seq_id == 0) {
+            applied_cursor = DurablePrefix{};
+        } else {
+            // Best-effort promotion: the replay index is authoritative and
+            // PromoteReplayToServing never reads the batch id, so the cursor
+            // is informational. Record the applied sequence for the handoff.
+            applied_cursor = DurablePrefix{.batch_id = 0,
+                                           .last_seq = latest_applied_seq_id};
+        }
     }
-    if (!applied_cursor || applied_cursor->last_seq != latest_applied_seq_id) {
-        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
-        return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    if (applied_cursor->last_seq != latest_applied_seq_id) {
+        LOG(WARNING) << "Best-effort replay promotion with incomplete catch-up, "
+                     << "applied_seq=" << latest_applied_seq_id
+                     << ", durable_cursor_seq=" << applied_cursor->last_seq
+                     << ". The OpLog writer will resume from the durable "
+                        "prefix, leaving a gap.";
     }
 
     ViewVersionId producer_view_version = batch_snapshot_producer_view_version_;

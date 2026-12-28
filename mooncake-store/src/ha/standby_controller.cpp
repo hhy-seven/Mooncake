@@ -47,6 +47,8 @@ std::unique_ptr<HotStandbyService> CreateStandbyService(
         .enable_standby_replay = config.standby_replay_mode,
         .oplog_poll_interval_ms = config.oplog_poll_interval_ms,
         .batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec,
+        .promotion_catch_up_deadline_ms =
+            config.promotion_catch_up_deadline_ms,
     };
     if (config.standby_replay_mode) {
         // Replay builds a lightweight MasterService whose index promotion
