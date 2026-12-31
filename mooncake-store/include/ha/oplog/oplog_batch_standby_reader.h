@@ -58,6 +58,18 @@ class OpLogBatchStandbyReader {
     std::optional<DurablePrefix> GetLastAppliedDurablePrefix() const {
         return last_applied_durable_prefix_;
     }
+    // Cursor of the last fully applied batch, including while the reader is
+    // still catching up (GetLastAppliedDurablePrefix only advances once the
+    // durable prefix is reached). Used to preserve replication progress across
+    // a fatal poll failure.
+    std::optional<DurablePrefix> GetAppliedBatchCursor() const {
+        if (last_applied_batch_id_ == 0 && !last_scanned_batch_last_seq_) {
+            return std::nullopt;
+        }
+        return DurablePrefix{
+            .batch_id = last_applied_batch_id_,
+            .last_seq = last_scanned_batch_last_seq_.value_or(0)};
+    }
 
    private:
     OpLogBatchStandbyPollResult PollBatches(

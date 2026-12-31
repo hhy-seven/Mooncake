@@ -892,9 +892,13 @@ MasterService::BuildReplayReplica(const TenantId& tenant_id,
                                   const Replica::Descriptor& desc,
                                   uint64_t object_size,
                                   ClientSessionRegistry::RestoreBatch& owners,
-                                  uintptr_t& out_address, uint64_t& out_size) {
+                                  uintptr_t& out_address, uint64_t& out_size,
+                                  bool* reserve_failed) {
     out_address = 0;
     out_size = 0;
+    if (reserve_failed != nullptr) {
+        *reserve_failed = false;
+    }
     if (desc.is_memory_replica()) {
         const auto& buffer = desc.get_memory_descriptor().buffer_descriptor;
         auto bind = standby_segment_table_->Lookup(buffer.transport_endpoint_);
@@ -915,13 +919,32 @@ MasterService::BuildReplayReplica(const TenantId& tenant_id,
         }
         if (desc.status != ReplicaStatus::REMOVED &&
             desc.status != ReplicaStatus::FAILED) {
+            StandbySegmentTable::ReserveFailure failure;
             if (!standby_segment_table_->ReserveRange(
                     buffer.transport_endpoint_, buffer.buffer_address_,
-                    buffer.size_)) {
-                LOG(ERROR) << "ReplayPublish: overlapping or over-capacity "
-                              "memory descriptor, tenant="
-                           << tenant_id.value() << ", key=" << key;
-                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    buffer.size_, &failure)) {
+                // A single bad replica must not stop replication: drop it and
+                // let the caller roll back what this publication reserved.
+                LOG(ERROR) << "ReplayPublish: reserve failure, dropping replica"
+                           << ", tenant=" << tenant_id.value()
+                           << ", key=" << key
+                           << ", endpoint=" << buffer.transport_endpoint_
+                           << ", addr=" << buffer.buffer_address_
+                           << ", size=" << buffer.size_
+                           << ", charged_bytes=" << failure.charged_bytes
+                           << ", capacity=" << failure.capacity
+                           << ", reason=" << failure.reason;
+                if (failure.conflict_addr.has_value()) {
+                    LOG(ERROR) << "ReplayPublish: conflicting range, endpoint="
+                               << buffer.transport_endpoint_
+                               << ", conflict_addr=" << *failure.conflict_addr
+                               << ", conflict_size="
+                               << failure.conflict_size.value_or(0);
+                }
+                if (reserve_failed != nullptr) {
+                    *reserve_failed = true;
+                }
+                return std::optional<Replica>{};
             }
         }
         auto restored_buffer =
@@ -998,38 +1021,84 @@ tl::expected<void, ErrorCode> MasterService::ReplayPublish(
     MetadataAccessorRW accessor(this, {resolved_tenant, key},
                                 MetadataAccessorRW::CreateKey{
                                     /*cleanup_invalid=*/false});
-    if (accessor.IsPublished()) {
-        // Upsert: replace the object still present under the key.
-        standby_segment_table_->ReleaseObject(resolved_tenant,
-                                              accessor.GetRef(),
-                                              accessor.Get());
-        accessor.TearDownForReplay();
-    }
+    const bool had_object = accessor.IsPublished();
+
+    struct ReservedRange {
+        std::string endpoint;
+        uintptr_t address{0};
+        uint64_t size{0};
+    };
+    std::vector<ReservedRange> reserved;
+    const auto release_reserved = [&] {
+        for (const auto& range : reserved) {
+            standby_segment_table_->ReleaseRange(range.endpoint, range.address,
+                                                 range.size);
+        }
+        reserved.clear();
+    };
 
     std::vector<Replica> replicas;
     replicas.reserve(payload.replicas.size());
     bool dropped_stale = false;
+    bool reserve_failed = false;
     ReplicaID max_id = 0;
     for (const auto& desc : payload.replicas) {
         uintptr_t address = 0;
         uint64_t size = 0;
+        bool replica_reserve_failed = false;
         auto built = BuildReplayReplica(resolved_tenant, key, desc, payload.size,
-                                        owners, address, size);
+                                        owners, address, size,
+                                        &replica_reserve_failed);
         if (!built) {
+            release_reserved();
             return tl::make_unexpected(built.error());
+        }
+        if (replica_reserve_failed) {
+            reserve_failed = true;
         }
         if (!built->has_value()) {
             dropped_stale = true;
             continue;
         }
+        if (desc.is_memory_replica() &&
+            desc.status != ReplicaStatus::REMOVED &&
+            desc.status != ReplicaStatus::FAILED) {
+            reserved.push_back(
+                {.endpoint = desc.get_memory_descriptor()
+                                 .buffer_descriptor.transport_endpoint_,
+                 .address = address,
+                 .size = size});
+        }
         replicas.push_back(std::move(*built.value()));
         max_id = std::max(max_id, desc.id);
+    }
+
+    if (reserve_failed) {
+        // One replica could not be reserved. Keep whatever object the key
+        // already had and roll back every range this publication reserved, so
+        // a single bad replica neither stops replication nor leaves orphan
+        // ranges that make the next publication fail at the same place.
+        release_reserved();
+        LOG(WARNING) << "ReplayPublish: dropping object after a reserve failure"
+                     << ", tenant=" << resolved_tenant.value()
+                     << ", key=" << key
+                     << ", replicas=" << payload.replicas.size();
+        return {};
     }
     if (replicas.empty() && dropped_stale) {
         LOG(WARNING) << "ReplayPublish: dropping object with no surviving "
                         "replicas, tenant="
                      << resolved_tenant.value() << ", key=" << key;
         return {};
+    }
+
+    if (had_object) {
+        // Replace the previous publication only after every replica in the new
+        // one is built and reserved.
+        standby_segment_table_->ReleaseObject(resolved_tenant,
+                                              accessor.GetRef(),
+                                              accessor.Get());
+        accessor.TearDownForReplay();
     }
 
     const auto now = std::chrono::system_clock::now();

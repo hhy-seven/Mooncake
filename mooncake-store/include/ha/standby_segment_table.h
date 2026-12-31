@@ -70,9 +70,24 @@ class StandbySegmentTable {
 
     // Reserve [addr, addr + size) on `endpoint` and charge it against the
     // segment capacity. Returns false on zero size, address overflow, capacity
-    // overflow, or overlap with an already-reserved live range; the caller
-    // treats a false result as a corrupt log and rebootstraps.
-    bool ReserveRange(const std::string& endpoint, uintptr_t addr, uint64_t size);
+    // overflow, or overlap with an already-reserved live range. A false result
+    // is not a corrupt log: the caller drops the replica and rolls back the
+    // publication, so one bad replica cannot stop OpLog replication.
+    struct ReserveFailure {
+        uint64_t charged_bytes{0};
+        uint64_t capacity{0};
+        const char* reason{"unknown_segment"};
+        std::optional<uintptr_t> conflict_addr;
+        std::optional<uint64_t> conflict_size;
+    };
+    bool ReserveRange(const std::string& endpoint, uintptr_t addr, uint64_t size,
+                      ReserveFailure* failure = nullptr);
+
+    // Release one exact reservation (addr, size) on `endpoint`, undoing a
+    // successful ReserveRange. Used to roll back reservations when a
+    // publication is abandoned. Returns false when no matching range exists.
+    bool ReleaseRange(const std::string& endpoint, uintptr_t addr,
+                      uint64_t size);
 
     // Record that `ref` holds memory `replica_id` on `endpoint` so a remount
     // re-adopts it. No-op when the segment is unknown.

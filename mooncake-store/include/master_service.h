@@ -1364,15 +1364,18 @@ class MasterService {
     // once. Idempotent.
     void RebaseStandbyMetrics();
     // Builds one Replica from a descriptor, binding memory replicas to the
-    // standby segment table. Returns nullopt when the descriptor is dropped on
-    // an unknown segment; a hard inconsistency (overlap, capacity, bad size)
-    // returns an error. Reports the memory buffer address/size through
-    // `out_address`/`out_size` (0 for non-memory replicas).
+    // standby segment table. Returns nullopt when the descriptor is dropped
+    // (unknown segment, or a memory range that overlaps/overflows: the caller
+    // rolls back the publication and drops the object). A hard inconsistency
+    // in a non-memory descriptor returns an error. Reports the memory buffer
+    // address/size through `out_address`/`out_size` (0 for non-memory
+    // replicas), and sets `reserve_failed` when a range reservation was
+    // refused so the caller can roll back what it already reserved.
     tl::expected<std::optional<Replica>, ErrorCode> BuildReplayReplica(
         const TenantId& tenant_id, const std::string& key,
         const Replica::Descriptor& desc, uint64_t object_size,
         ClientSessionRegistry::RestoreBatch& owners, uintptr_t& out_address,
-        uint64_t& out_size);
+        uint64_t& out_size, bool* reserve_failed = nullptr);
     // Advances Replica::next_id_ to at least id + 1. Never rolls back.
     static void AdvanceReplicaNextId(ReplicaID id);
 

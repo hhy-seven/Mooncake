@@ -1122,6 +1122,187 @@ TEST_F(PromotionCatchUpTest, ReplayBestEffortPromotionProceedsOnCatchUpFatal) {
     EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
 }
 
+TEST_F(PromotionCatchUpTest, ReplayFatalPollFailurePreservesAppliedCursor) {
+    // A fatal poll failure keeps the replay index. The restart must resume from
+    // the preserved applied cursor, not from sequence 0.
+    config_.enable_standby_replay = true;
+    config_.oplog_poll_interval_ms = 1;
+    config_.replay_service_config.standby_replay_mode = true;
+    config_.replay_service_config.cluster_id = cluster_id_;
+    config_.replay_service_config.default_kv_lease_ttl = 5000;
+    config_.replay_service_config.enable_metric_reporting = false;
+
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 2})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                  EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))));
+
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetCatchUpBatchKvBackendForTesting(batch_backend_);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_EQ(StandbyState::WATCHING, service_->GetState());
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 2));
+
+    // Batch 2's record disagrees with the durable prefix, so the poll fails
+    // closed with INCOMPLETE_OPLOG_CATCH_UP and the standby goes FAILED.
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 2, .last_seq = 3})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 2),
+                                  EncodeOpLogBatchRecord(MakeBatch(2, 3, 4))));
+    ASSERT_TRUE(WaitForState(*service_, StandbyState::FAILED));
+    // Nothing from batch 2 was applied: the cursor stays at sequence 2.
+    EXPECT_EQ(2u, service_->GetLatestAppliedSequenceId());
+
+    // Restart with the bad batch fixed. The preserved cursor must appear in the
+    // baseline instead of a zero restart over the populated index.
+    service_->Stop();
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 2),
+                                  EncodeOpLogBatchRecord(MakeBatch(2, 3, 3))));
+    testing::internal::CaptureStderr();
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    const std::string restart_logs = testing::internal::GetCapturedStderr();
+    EXPECT_NE(std::string::npos,
+              restart_logs.find(
+                  "Standby replay baseline ready, applied_seq=2")) << restart_logs;
+    // The follower resumes the remaining batch instead of replaying batch 1.
+    EXPECT_TRUE(WaitForAppliedSequence(*service_, 3));
+}
+
+TEST_F(PromotionCatchUpTest, ReplayRestartWithoutCursorDiscardsPopulatedIndex) {
+    // A restart that loses the applied cursor must not replay from sequence 0
+    // over the populated index; the index is discarded so both agree again.
+    config_.enable_standby_replay = true;
+    config_.oplog_poll_interval_ms = 1;
+    config_.replay_service_config.standby_replay_mode = true;
+    config_.replay_service_config.cluster_id = cluster_id_;
+    config_.replay_service_config.default_kv_lease_ttl = 5000;
+    config_.replay_service_config.enable_metric_reporting = false;
+
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 2})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                  EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))));
+
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetCatchUpBatchKvBackendForTesting(batch_backend_);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 2));
+    ASSERT_GT(service_->ReplayService()->master_service().GetKeyCount(), 0u);
+
+    // A clean stop keeps no preserved cursor; the next Start sees an index
+    // without a cursor and must discard it.
+    service_->Stop();
+    testing::internal::CaptureStderr();
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    const std::string restart_logs = testing::internal::GetCapturedStderr();
+    EXPECT_NE(std::string::npos,
+              restart_logs.find("Standby replay index kept without an applied "
+                                "cursor"));
+    EXPECT_NE(std::string::npos,
+              restart_logs.find(
+                  "Standby replay baseline ready, applied_seq=0"));
+}
+
+TEST_F(PromotionCatchUpTest, ReplayPublishDropsObjectAfterReserveFailure) {
+    // A replica whose memory range cannot be reserved must not fail the whole
+    // replication: the object is dropped, the successful reservations are
+    // rolled back, and later publications on the same range still succeed.
+    config_.enable_standby_replay = true;
+    config_.oplog_poll_interval_ms = 60000;
+    config_.replay_service_config.standby_replay_mode = true;
+    config_.replay_service_config.cluster_id = cluster_id_;
+    config_.replay_service_config.default_kv_lease_ttl = 5000;
+    config_.replay_service_config.enable_metric_reporting = false;
+
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetCatchUpBatchKvBackendForTesting(batch_backend_);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    MasterService& replay = service_->ReplayService()->master_service();
+    ASSERT_TRUE(replay.IsStandbyReplayMode());
+
+    const std::string endpoint = "segment-test";
+    ASSERT_TRUE(
+        replay
+            .ReplayLoadSegments(std::vector<StandbySegmentInfo>{
+                StandbySegmentInfo{.segment_name = "seg-test",
+                                   .transport_endpoint = endpoint,
+                                   .capacity = 1 << 20,
+                                   .is_memory_segment = true,
+                                   .file_path = ""}})
+            .has_value());
+
+    const auto make_descriptor = [&](ReplicaID id, uintptr_t address,
+                                     uint64_t size) {
+        Replica::Descriptor desc;
+        desc.id = id;
+        desc.status = ReplicaStatus::COMPLETE;
+        MemoryDescriptor memory;
+        memory.buffer_descriptor.size_ = size;
+        memory.buffer_descriptor.buffer_address_ = address;
+        memory.buffer_descriptor.protocol_ = "tcp";
+        memory.buffer_descriptor.transport_endpoint_ = endpoint;
+        desc.descriptor_variant = std::move(memory);
+        return desc;
+    };
+    const auto make_payload = [](uint64_t size,
+                                 std::vector<Replica::Descriptor> replicas) {
+        MetadataPayload payload;
+        payload.client_id = {1, 2};
+        payload.size = size;
+        payload.replicas = std::move(replicas);
+        return payload;
+    };
+    const TenantId tenant = TenantId::Default();
+
+    ASSERT_TRUE(
+        replay
+            .ReplayPublish(
+                tenant, "replay-key-1",
+                make_payload(0x100, {make_descriptor(1, 0x1000, 0x100)}))
+            .has_value());
+    const size_t keys_after_first = replay.GetKeyCount();
+    EXPECT_EQ(1u, keys_after_first);
+
+    // Two replicas claim the same range: the second reservation overlaps the
+    // first, so the whole object is dropped and the first reservation is
+    // rolled back.
+    ASSERT_TRUE(
+        replay
+            .ReplayPublish(
+                tenant, "replay-key-2",
+                make_payload(0x100, {make_descriptor(2, 0x1000, 0x100),
+                                     make_descriptor(3, 0x1000, 0x100)}))
+            .has_value());
+    EXPECT_EQ(keys_after_first, replay.GetKeyCount());
+
+    // The range rolled back above is free again.
+    ASSERT_TRUE(
+        replay
+            .ReplayPublish(
+                tenant, "replay-key-3",
+                make_payload(0x100, {make_descriptor(4, 0x1000, 0x100)}))
+            .has_value());
+    EXPECT_EQ(keys_after_first + 1, replay.GetKeyCount());
+
+    // The reserve failure did not stop the replication service.
+    EXPECT_EQ(StandbyState::WATCHING, service_->GetState());
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

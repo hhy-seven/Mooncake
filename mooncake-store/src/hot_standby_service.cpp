@@ -254,8 +254,30 @@ ErrorCode HotStandbyService::LoadSnapshotBaselineLocked(
 ErrorCode HotStandbyService::PrepareReplayBaselineLocked(
     uint64_t& baseline_seq_id) {
     baseline_seq_id = 0;
+    const bool has_applied_cursor =
+        batch_snapshot_baseline_.has_value() &&
+        batch_snapshot_baseline_->last_seq > 0;
+    if (replay_service_ != nullptr && !has_applied_cursor) {
+        // A replay index without a usable applied cursor is unusable: starting
+        // from sequence 0 would reapply the whole history over a populated
+        // index and never converge on the leader's state. Discard the index so
+        // both start from the same point (snapshot baseline, or empty at
+        // sequence 0).
+        LOG(WARNING) << "Standby replay index kept without an applied cursor; "
+                        "discarding the index to keep index and cursor "
+                        "consistent";
+        replay_service_.reset();
+        // Drop the stale cursor with the index; a snapshot baseline below (or
+        // an empty index at sequence 0) becomes the new starting point.
+        batch_snapshot_baseline_.reset();
+        {
+            std::lock_guard<std::mutex> cursor_lock(
+                batch_snapshot_cursor_mutex_);
+            last_applied_batch_snapshot_prefix_.reset();
+        }
+    }
     const bool preserved =
-        replay_service_ != nullptr && batch_snapshot_baseline_.has_value();
+        replay_service_ != nullptr && has_applied_cursor;
     if (replay_service_ == nullptr) {
         // Fresh standby: build the replay index and seed it from the snapshot
         // baseline when one is configured.
@@ -271,8 +293,8 @@ ErrorCode HotStandbyService::PrepareReplayBaselineLocked(
             }
         }
     } else if (preserved) {
-        // Reattached after a failed promotion: the index is already built and
-        // the cursor is preserved, so resume from it.
+        // Index and cursor survived a fatal run (or a failed promotion):
+        // resume from the preserved cursor instead of replaying from 0.
         baseline_seq_id = batch_snapshot_baseline_->last_seq;
     }
 
@@ -290,9 +312,12 @@ ErrorCode HotStandbyService::PrepareReplayBaselineLocked(
         std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
         last_applied_batch_snapshot_prefix_ = *batch_snapshot_baseline_;
     }
+    // Both guards above leave index and cursor consistent; consume the flag.
+    preserve_promotion_baseline_ = false;
     LOG(INFO) << "Standby replay baseline ready, "
-                      << "applied_seq=" << baseline_seq_id
-                      << ", batch_id=" << batch_snapshot_baseline_->batch_id;
+              << "applied_seq=" << baseline_seq_id << ", batch_id="
+              << (batch_snapshot_baseline_ ? batch_snapshot_baseline_->batch_id
+                                           : 0);
     return ErrorCode::OK;
 }
 
@@ -1557,6 +1582,36 @@ void HotStandbyService::ReplicationLoop() {
                     LOG(ERROR) << "Fatal batch-record standby poll failure, "
                                << "err=" << static_cast<int>(result.error);
                 }
+                // The replay index survives the restart (Start() does not
+                // rebuild it), so the applied cursor must survive with it.
+                // Replaying from sequence 0 over a populated index would
+                // reapply the whole history instead of converging on the
+                // leader's state. Prefer the last fully applied batch cursor,
+                // which advances during catch-up; a partially applied batch is
+                // re-read and its already applied prefix is skipped (or
+                // reapplied idempotently).
+                std::optional<DurablePrefix> restart_cursor;
+                if (batch_standby_reader_) {
+                    restart_cursor =
+                        batch_standby_reader_->GetAppliedBatchCursor();
+                    if (!restart_cursor) {
+                        restart_cursor =
+                            batch_standby_reader_
+                                ->GetLastAppliedDurablePrefix();
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> cursor_lock(
+                        batch_snapshot_cursor_mutex_);
+                    if (restart_cursor) {
+                        batch_snapshot_baseline_ = *restart_cursor;
+                        last_applied_batch_snapshot_prefix_ = *restart_cursor;
+                    } else if (last_applied_batch_snapshot_prefix_) {
+                        batch_snapshot_baseline_ =
+                            *last_applied_batch_snapshot_prefix_;
+                    }
+                }
+                preserve_promotion_baseline_ = true;
                 state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
                 replication_loop_cv_.notify_all();
                 break;

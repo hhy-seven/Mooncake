@@ -335,7 +335,9 @@ class HotStandbyService {
     std::optional<DurablePrefix> batch_snapshot_baseline_;
     ViewVersionId batch_snapshot_producer_view_version_{0};
     std::vector<StandbySegmentInfo> preserved_segments_;
-    bool preserve_promotion_baseline_{false};
+    // Set when a run ends without a clean stop (e.g. a fatal poll failure) so
+    // the next Start() keeps the replay index and its applied cursor together.
+    std::atomic<bool> preserve_promotion_baseline_{false};
 
     std::shared_ptr<HaKvBackend> catch_up_batch_kv_backend_for_testing_;
 

@@ -86,30 +86,72 @@ std::optional<StandbySegmentTable::BindTarget> StandbySegmentTable::Lookup(
 }
 
 bool StandbySegmentTable::ReserveRange(const std::string& endpoint,
+                                       uintptr_t addr, uint64_t size,
+                                       ReserveFailure* failure) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Entry* entry = FindByEndpoint(endpoint);
+    if (entry == nullptr) {
+        if (failure != nullptr) {
+            failure->reason = "unknown_segment";
+        }
+        return false;
+    }
+    const uint64_t capacity = entry->orphan.info.capacity;
+    if (failure != nullptr) {
+        failure->charged_bytes = entry->orphan.charged_bytes;
+        failure->capacity = capacity;
+    }
+    if (size == 0 ||
+        addr > std::numeric_limits<uintptr_t>::max() - size) {
+        if (failure != nullptr) {
+            failure->reason = "invalid_range";
+        }
+        return false;
+    }
+    if (entry->orphan.charged_bytes > capacity ||
+        size > capacity - entry->orphan.charged_bytes) {
+        if (failure != nullptr) {
+            failure->reason = "over_capacity";
+        }
+        return false;
+    }
+    const uintptr_t end = addr + size;
+    auto next = entry->ranges.lower_bound(addr);
+    const bool overlaps_next = next != entry->ranges.end() && end > next->first;
+    const bool overlaps_prev =
+        next != entry->ranges.begin() &&
+        std::prev(next)->first + std::prev(next)->second > addr;
+    if (overlaps_next || overlaps_prev) {
+        if (failure != nullptr) {
+            failure->reason = "overlap";
+            const auto conflict = overlaps_prev ? std::prev(next) : next;
+            failure->conflict_addr = conflict->first;
+            failure->conflict_size = conflict->second;
+        }
+        return false;
+    }
+    entry->ranges.emplace(addr, size);
+    entry->orphan.charged_bytes += size;
+    return true;
+}
+
+bool StandbySegmentTable::ReleaseRange(const std::string& endpoint,
                                        uintptr_t addr, uint64_t size) {
     std::lock_guard<std::mutex> lock(mutex_);
     Entry* entry = FindByEndpoint(endpoint);
     if (entry == nullptr) {
         return false;
     }
-    if (size == 0 ||
-        addr > std::numeric_limits<uintptr_t>::max() - size) {
+    auto it = entry->ranges.find(addr);
+    if (it == entry->ranges.end() || it->second != size) {
         return false;
     }
-    const uint64_t capacity = entry->orphan.info.capacity;
-    if (entry->orphan.charged_bytes > capacity ||
-        size > capacity - entry->orphan.charged_bytes) {
-        return false;
+    if (entry->orphan.charged_bytes >= size) {
+        entry->orphan.charged_bytes -= size;
+    } else {
+        entry->orphan.charged_bytes = 0;
     }
-    const uintptr_t end = addr + size;
-    auto next = entry->ranges.lower_bound(addr);
-    if ((next != entry->ranges.end() && end > next->first) ||
-        (next != entry->ranges.begin() &&
-         std::prev(next)->first + std::prev(next)->second > addr)) {
-        return false;
-    }
-    entry->ranges.emplace(addr, size);
-    entry->orphan.charged_bytes += size;
+    entry->ranges.erase(it);
     return true;
 }
 
