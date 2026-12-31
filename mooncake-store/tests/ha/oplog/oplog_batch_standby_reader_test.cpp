@@ -3,8 +3,9 @@
 #include <gtest/gtest.h>
 #include <xxhash.h>
 
-#include <map>
 #include <functional>
+#include <chrono>
+#include <map>
 #include <string_view>
 #include <string>
 #include <vector>
@@ -627,6 +628,77 @@ TEST(OpLogBatchStandbyReaderTest, AlreadyAppliedEntriesAreSkipped) {
     ASSERT_EQ(ErrorCode::OK, result.error);
     EXPECT_EQ(1u, result.applied_entries);
     EXPECT_EQ(4u, applier.GetExpectedSequenceId());
+}
+
+TEST(OpLogBatchStandbyReaderTest, PollPastDeadlineMakesNoProgress) {
+    FakeHaKvBackend backend;
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildDurablePrefixKey("clusterA"),
+                          EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildBatchRecordKey("clusterA", 1),
+                          EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
+    MockMetadataStore metadata_store;
+    OpLogApplier applier(&metadata_store, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+
+    const auto past = std::chrono::steady_clock::now() -
+                      std::chrono::milliseconds(1);
+    auto blocked = reader.PollOnce(1024, past);
+
+    EXPECT_TRUE(blocked.deadline_reached);
+    EXPECT_EQ(ErrorCode::OK, blocked.error);
+    EXPECT_EQ(OpLogBatchStandbyPollDisposition::OK, blocked.disposition);
+    EXPECT_EQ(0u, blocked.applied_entries);
+    EXPECT_FALSE(blocked.durable_prefix_present);
+    // The budget expired before the first backend read.
+    EXPECT_EQ(0, backend.range_calls());
+    EXPECT_EQ(1u, applier.GetExpectedSequenceId());
+
+    // A later poll without a deadline makes progress and is not treated as a
+    // catch-up failure.
+    auto next = reader.PollOnce();
+    EXPECT_FALSE(next.deadline_reached);
+    EXPECT_EQ(ErrorCode::OK, next.error);
+    EXPECT_EQ(1u, next.applied_entries);
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+}
+
+TEST(OpLogBatchStandbyReaderTest, DeadlineBetweenPagesKeepsAppliedPrefix) {
+    FakeHaKvBackend backend;
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildDurablePrefixKey("clusterA"),
+                          EncodeDurablePrefix({.batch_id = 2, .last_seq = 4})));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildBatchRecordKey("clusterA", 1),
+                          EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildBatchRecordKey("clusterA", 2),
+                          EncodeOpLogBatchRecord(MakeBatch(2, 3, 4))));
+    MockMetadataStore metadata_store;
+    OpLogApplier applier(&metadata_store, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+
+    // One batch per poll: applies batch 1 (seq 1..2).
+    auto first = reader.PollOnce(1);
+    ASSERT_EQ(ErrorCode::OK, first.error);
+    EXPECT_EQ(2u, first.applied_entries);
+    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
+
+    // Expired budget keeps the applied prefix and does not advance the cursor.
+    const auto past = std::chrono::steady_clock::now() -
+                      std::chrono::milliseconds(1);
+    auto blocked = reader.PollOnce(1024, past);
+    EXPECT_TRUE(blocked.deadline_reached);
+    EXPECT_EQ(0u, blocked.applied_entries);
+    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
+
+    // The next poll resumes at batch 2 without re-applying batch 1.
+    auto resumed = reader.PollOnce(1);
+    ASSERT_EQ(ErrorCode::OK, resumed.error);
+    EXPECT_FALSE(resumed.deadline_reached);
+    EXPECT_EQ(2u, resumed.applied_entries);
+    EXPECT_EQ(5u, applier.GetExpectedSequenceId());
 }
 
 }  // namespace mooncake::test

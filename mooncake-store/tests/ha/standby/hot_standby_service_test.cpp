@@ -18,6 +18,7 @@
 
 #include "ha_metric_manager.h"
 #include "master_service.h"
+#include "rpc_service.h"
 #include "metadata_store.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_codec.h"
@@ -1069,6 +1070,53 @@ TEST_F(PromotionCatchUpTest, ReplayBestEffortPromotionSucceedsAfterDeadline) {
                                   EncodeOpLogBatchRecord(MakeBatch(2, 2, 2))));
 
     auto handoff = service_->PromoteReplayAndDetach();
+    ASSERT_TRUE(handoff.has_value()) << toString(handoff.error());
+    EXPECT_EQ(1u, handoff->applied_cursor.last_seq);
+    EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
+}
+
+TEST_F(PromotionCatchUpTest, ReplayBestEffortPromotionProceedsOnCatchUpFatal) {
+    // A non-retryable catch-up outcome (here: a sequence gap in batch 2) must
+    // not fail the promotion under the best-effort policy. It promotes with a
+    // gap so the writer can resume from the durable prefix.
+    config_.enable_standby_replay = true;
+    config_.promotion_catch_up_deadline_ms = 1000;
+    // Keep the follower quiet between the setup and the promotion so the
+    // background loop cannot consume the bad batch first.
+    config_.oplog_poll_interval_ms = 60000;
+    config_.replay_service_config.standby_replay_mode = true;
+    config_.replay_service_config.cluster_id = cluster_id_;
+    config_.replay_service_config.default_kv_lease_ttl = 5000;
+    config_.replay_service_config.enable_metric_reporting = false;
+
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                  EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
+
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetCatchUpBatchKvBackendForTesting(batch_backend_);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_EQ(StandbyState::WATCHING, service_->GetState());
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
+
+    // Batch 2's record covers seq 2..3 while the durable prefix only declares
+    // seq 2, so the final catch-up fails closed with
+    // INCOMPLETE_OPLOG_CATCH_UP (non-retryable) before applying anything.
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 2, .last_seq = 2})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 2),
+                                  EncodeOpLogBatchRecord(MakeBatch(2, 2, 3))));
+
+    auto handoff = service_->PromoteReplayAndDetach();
+
     ASSERT_TRUE(handoff.has_value()) << toString(handoff.error());
     EXPECT_EQ(1u, handoff->applied_cursor.last_seq);
     EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());

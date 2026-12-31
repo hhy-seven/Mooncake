@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -30,6 +31,10 @@ struct OpLogBatchStandbyPollResult {
     size_t applied_batches{0};
     DurablePrefix durable_prefix{};
     uint64_t compaction_floor{0};
+    // True when the poll stopped early because the caller's deadline elapsed.
+    // Applied progress is kept; an unfinished batch is not advanced, so the
+    // next poll re-reads it and skips already-applied entries.
+    bool deadline_reached{false};
 };
 
 class OpLogBatchStandbyReader {
@@ -37,7 +42,13 @@ class OpLogBatchStandbyReader {
     OpLogBatchStandbyReader(std::string cluster_id, HaKvBackend& backend,
                             OpLogApplier& applier);
 
-    OpLogBatchStandbyPollResult PollOnce(size_t max_batches = 1024);
+    // `max_batches` bounds the work per poll; `deadline` (optional) bounds the
+    // wall-clock time. When the deadline elapses the poll returns early with
+    // `deadline_reached=true` and keeps the applied prefix for the next call.
+    OpLogBatchStandbyPollResult PollOnce(
+        size_t max_batches = 1024,
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt);
     // Seed the reader after a materialized snapshot. The next poll starts at
     // cursor.batch_id + 1 and validates the complete suffix.
     ErrorCode SetBaselineCursor(const DurablePrefix& cursor);
@@ -49,7 +60,10 @@ class OpLogBatchStandbyReader {
     }
 
    private:
-    OpLogBatchStandbyPollResult PollBatches(size_t max_batches, uint64_t floor);
+    OpLogBatchStandbyPollResult PollBatches(
+        size_t max_batches, uint64_t floor,
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt);
     OpLogBatchStorage storage_;
     OpLogApplier& applier_;
     bool batch_format_seen_{false};

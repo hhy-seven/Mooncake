@@ -1,5 +1,6 @@
 #include "ha/oplog/oplog_batch_standby_reader.h"
 
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -50,8 +51,14 @@ ErrorCode OpLogBatchStandbyReader::SetBaselineCursor(
 }
 
 OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
-    size_t max_batches) {
+    size_t max_batches,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
     OpLogBatchStandbyPollResult result;
+    if (deadline.has_value() &&
+        std::chrono::steady_clock::now() >= *deadline) {
+        result.deadline_reached = true;
+        return result;
+    }
     uint64_t floor = 0;
     ErrorCode err = storage_.ReadCompactionFloor(floor);
     if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) {
@@ -65,7 +72,11 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
         result.error = ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
         return result;
     }
-    result = PollBatches(max_batches, floor);
+    result = PollBatches(max_batches, floor, deadline);
+    if (result.deadline_reached) {
+        // The caller's budget is exhausted; do not run the extra floor read.
+        return result;
+    }
     if (result.disposition == OpLogBatchStandbyPollDisposition::FATAL) {
         // Pruning may advance after the initial floor read. Classify missing
         // history against the current floor before declaring corruption.
@@ -79,7 +90,7 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
         } else if (err == ErrorCode::OK && current_floor > floor &&
                    current_floor == last_applied_batch_id_) {
             const auto applied_batches = result.applied_batches;
-            result = PollBatches(max_batches, current_floor);
+            result = PollBatches(max_batches, current_floor, deadline);
             result.applied_batches += applied_batches;
         } else if (err != ErrorCode::OK &&
                    err != ErrorCode::ETCD_KEY_NOT_EXIST) {
@@ -90,9 +101,23 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
 }
 
 OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
-    size_t max_batches, uint64_t floor) {
+    size_t max_batches, uint64_t floor,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
     OpLogBatchStandbyPollResult result;
     result.compaction_floor = floor;
+    const auto deadline_reached = [&deadline] {
+        return deadline.has_value() &&
+               std::chrono::steady_clock::now() >= *deadline;
+    };
+    // Applied progress is kept; the unfinished batch is not advanced, so the
+    // next poll re-reads it and skips entries already applied.
+    const auto stop_for_deadline = [&result] {
+        result.deadline_reached = true;
+        return result;
+    };
+    if (deadline_reached()) {
+        return stop_for_deadline();
+    }
     DurablePrefix prefix;
     auto err = storage_.ReadDurablePrefix(prefix);
     if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
@@ -142,6 +167,9 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
     }
 
     TestFailPoint::Wait("standby_prefix_read_before_batch");
+    if (deadline_reached()) {
+        return stop_for_deadline();
+    }
     OpLogBatchRecord target_batch;
     err = storage_.ReadBatch(prefix.batch_id, target_batch);
     if (err != ErrorCode::OK) {
@@ -163,6 +191,9 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
         return result;
     }
 
+    if (deadline_reached()) {
+        return stop_for_deadline();
+    }
     std::vector<OpLogBatchRecord> batches;
     err =
         storage_.ReadBatchesAfter(last_applied_batch_id_, max_batches, batches);
@@ -171,6 +202,9 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
         return result;
     }
     for (const auto& batch : batches) {
+        if (deadline_reached()) {
+            return stop_for_deadline();
+        }
         if (last_applied_batch_id_ == UINT64_MAX ||
             (last_applied_batch_id_ != 0 &&
              batch.batch_id != last_applied_batch_id_ + 1) ||
@@ -192,7 +226,14 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
             SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
             return result;
         }
+        size_t entries_since_deadline_check = 0;
         for (const auto& entry : batch.entries) {
+            // Checking every 256 entries keeps the clock read off the hot path
+            // while still bounding the overrun of a large batch.
+            if ((++entries_since_deadline_check & 0xFF) == 0 &&
+                deadline_reached()) {
+                return stop_for_deadline();
+            }
             if (entry.sequence_id > prefix.last_seq) {
                 break;
             }

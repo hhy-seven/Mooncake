@@ -653,6 +653,9 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
         std::chrono::seconds(config_.batch_oplog_retry_timeout_sec);
     const auto legacy_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    // Best-effort promotion bounds the work per poll: a single etcd Range
+    // cannot be cancelled, so smaller pages keep the wall-clock budget honest.
+    constexpr size_t kBestEffortPollBatches = 128;
     const bool best_effort =
         policy == PromotionCatchUpPolicy::kBestEffortFixedDeadline;
     const auto best_effort_deadline =
@@ -708,9 +711,21 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
         const uint64_t expected_before =
             oplog_applier_->GetExpectedSequenceId();
         const auto cursor_before = reader->GetLastAppliedDurablePrefix();
-        auto result = reader->PollOnce();
+        std::optional<std::chrono::steady_clock::time_point> poll_deadline;
+        if (best_effort) {
+            poll_deadline = best_effort_deadline;
+        }
+        auto result = reader->PollOnce(
+            best_effort ? kBestEffortPollBatches : 1024, poll_deadline);
         if (result.durable_prefix_present) {
             last_observed_prefix = result.durable_prefix;
+        }
+        if (best_effort && std::chrono::steady_clock::now() >=
+                               best_effort_deadline) {
+            return finish_best_effort("fixed deadline");
+        }
+        if (best_effort && result.deadline_reached) {
+            return finish_best_effort("poll deadline reached");
         }
         const uint64_t expected_after = oplog_applier_->GetExpectedSequenceId();
         const auto cursor_after = reader->GetLastAppliedDurablePrefix();
@@ -724,19 +739,22 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
             retry_delay = initial_retry_delay;
         }
         if (result.error != ErrorCode::OK) {
+            if (best_effort) {
+                // Prefer availability over completeness: promote with a gap
+                // instead of failing (and restarting) on apply/read errors.
+                return finish_best_effort("apply or read failure");
+            }
             if (result.disposition !=
                     OpLogBatchStandbyPollDisposition::RETRYABLE ||
                 !wait_to_retry()) {
-                if (best_effort &&
-                    result.disposition ==
-                        OpLogBatchStandbyPollDisposition::RETRYABLE) {
-                    return finish_best_effort("retry budget exhausted");
-                }
                 return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
             }
             continue;
         }
         if (!result.durable_prefix_present) {
+            if (best_effort) {
+                return finish_best_effort("durable prefix absent");
+            }
             return GetLocalLastAppliedSequenceIdLocked() == 0
                        ? ErrorCode::OK
                        : ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
